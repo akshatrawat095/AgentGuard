@@ -1,136 +1,191 @@
+<div align="center">
+  <img src="crates/app-desktop/icons/icon.png" width="84" alt="AgentGuard" />
+  <h1>AgentGuard</h1>
+  <p>
+    <strong>Local runtime guardrail, phantom <code>.env</code> vault, and instant file + SQLite rewind for AI coding agents.</strong>
+  </p>
+  <p>
+    Claude Code · Codex · Gemini CLI · Cursor · Antigravity · Ollama · Stdio MCP
+  </p>
+  <p>
+    <a href="https://github.com/akshatrawat095/AgentGuard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/akshatrawat095/AgentGuard/ci.yml?branch=main&style=flat-square&label=CI&color=1F6A71&labelColor=2B1C15" alt="CI status" /></a>
+    <a href="https://github.com/akshatrawat095/AgentGuard/releases"><img src="https://img.shields.io/github/v/release/akshatrawat095/AgentGuard?style=flat-square&label=Release&color=1F6A71&labelColor=2B1C15" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux-38261E?style=flat-square&labelColor=2B1C15" alt="Windows, macOS, and Linux" />
+    <img src="https://img.shields.io/badge/OS%20CA%20Edits-Zero%20Required-1F6A71?style=flat-square&labelColor=2B1C15" alt="Zero OS trust store edits required" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4D352A?style=flat-square&labelColor=2B1C15" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="#install">Install</a> &nbsp;·&nbsp;
+    <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
+    <a href="#self-test">15s Live Self-Test</a> &nbsp;·&nbsp;
+    <a href="#architecture">How It Works</a> &nbsp;·&nbsp;
+    <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
+    <a href="#limitations">Limitations</a>
+  </p>
+</div>
+
 <p align="center">
-  <img src="crates/app-desktop/icons/icon.png" width="76" alt="AgentGuard" />
+  <img src="docs/demo.gif" alt="Live split-screen capture: GET allowed, .env exfiltration blocked 403, DELETE paused by Toast HUD, and WAL SQLite + source rollback" width="880" />
 </p>
 
-<h1 align="center">AgentGuard</h1>
-
 <p align="center">
-  Local HTTP/HTTPS guardrail proxy, phantom <code>.env</code> vault, and instant workspace + SQLite rollback for coding agents.
-</p>
-
-<p align="center">
-  <a href="#install">Install</a> ·
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#self-test">15s Self-Test</a> ·
-  <a href="#how-it-works">How It Works</a> ·
-  <a href="#limitations">Limitations</a>
-</p>
-
-<p align="center">
-  <img src="docs/demo.gif" alt="Live AgentGuard split-screen capture: GET allowed, .env exfiltration blocked 403, DELETE paused by Toast HUD, and SQLite + file rollback" width="880" />
-</p>
-
-<p align="center">
-  <sub>Unedited capture from a fresh session: <code>GET</code> allowed, disk <code>.env</code> exfiltration blocked <code>403</code>, <code>DELETE</code> paused on Toast HUD, and files + WAL SQLite rolled back in 27 ms.<br/>Run the same check against <code>httpbin.org</code> yourself: <code>cd examples/demo && agentguard run -- python run_demo.py</code></sub>
+  <sub>Unedited capture from a fresh session — test every guard yourself against live <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
 </p>
 
 ---
 
-## Install
+## Why This Exists
 
-Prebuilt archives are built for `Windows x64/ARM64`, `macOS Apple Silicon`, and `Linux x64`:
+Running coding agents with shell access leaves three real gaps that terminal prompts alone do not cover:
 
-**Windows (PowerShell):**
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>1. Mid-Flight HTTP/HTTPS Pause HUD</strong><br />
+      Holds <code>DELETE</code>, <code>PUT</code>, <code>PATCH</code>, cloud infra writes, GraphQL mutations, and unapproved external writes before bytes leave.<br /><br />
+      Decide live with <code>[1] Allow</code> · <code>[2] Read-Only</code> · <code>[3] Block 403</code> · <code>[Esc] Kill Tree</code>.
+    </td>
+    <td width="50%" valign="top">
+      <strong>2. Phantom <code>.env</code> Secret Vault</strong><br />
+      Replaces <code>.env*</code> secrets in the wrapped child with format-preserving <code>PHANTOM_</code> tokens (<code>sk_live_PHANTOM_...</code>).<br /><br />
+      Unmasks only for allowed API hosts, scrubs LLM prompts, and blocks disk-read leaks across raw, JSON, Base64, and URL encoding.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>3. Turn-Coupled Workspace + SQLite Rewind</strong><br />
+      Captures incremental BLAKE3 + zstd blobs and WAL-safe SQLite Online Backups (60 ms sync budget) on mutating tool calls and session edits.<br /><br />
+      Restore wiped code and deleted rows cleanly via <code>agentguard rollback</code> or the Console <code>Rewind</code> button.
+    </td>
+    <td width="50%" valign="top">
+      <strong>4. Local LLMs, MCP Drift &amp; Pinned TLS</strong><br />
+      Auto reverse-proxies <code>OLLAMA_HOST</code> (<code>127.0.0.1:11434</code>), <code>OPENAI_BASE_URL</code>, and <code>ANTHROPIC_BASE_URL</code> with <code>NO_PROXY</code> untouched.<br /><br />
+      Detects stdio MCP <code>tools/list</code> schema drift and downgrades certificate-pinned clients cleanly to L4 <code>CONNECT</code> rules.
+    </td>
+  </tr>
+</table>
+
+<h2 id="install">Install</h2>
+
+Prebuilt archives ship for **Windows (`x86_64`, `ARM64`)**, **macOS (`Apple Silicon`)**, and **Linux (`x86_64`)**:
+
 ```powershell
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.ps1 | iex
 ```
 
-**macOS / Linux:**
 ```sh
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh | sh
 ```
 
 ## Quickstart
 
-Wrap any agent or script with `agentguard run -- <cmd>`. AgentGuard writes a combined CA bundle (`~/.agentguard/ca/bundle.pem`) and injects `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` for the child process while keeping your existing proxy/corporate CA configuration intact. Node, Python, Claude Code, Codex, Gemini CLI, and `curl` work without modifying your system trust store.
+Wrap any CLI agent or script. AgentGuard generates a scoped CA bundle (`~/.agentguard/ca/bundle.pem`) and injects `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` automatically, preserving existing corporate CAs and `NO_PROXY` rules without touching your system Root store.
 
 ```sh
-# Wrap an agent CLI or local automation script
+# Wrap CLI coding agents or scripts directly
 agentguard run -- claude
 agentguard run -- codex
 agentguard run -- gemini
 agentguard run -- python my_agent.py
 
-# Terminal-only prompt handling + OS process containment (Job Object / Landlock / Seatbelt)
+# Native OS sandbox (Job Object / Landlock / Seatbelt) + terminal prompts
 agentguard run --sandbox --interactive --no-ui -- node script.js
 
-# Inspect session checkpoints and rewind files + SQLite state
+# Rewind files + SQLite state or open the Flight Recorder Console
 agentguard checkpoints
 agentguard rollback --checkpoint 1
 agentguard ui
 ```
 
-## Desktop HUD & Flight Recorder
+## Desktop HUD & Flight Recorder Console
 
 <table>
   <tr>
     <td width="38%" valign="top">
       <img src="docs/toast-hud.png" alt="Toast HUD pausing DELETE https://httpbin.org/delete" width="100%" />
-      <br /><sub><strong>Pause HUD:</strong> holds mutating verbs mid-flight (<code>1</code> Allow, <code>2</code> Read-Only host rule, <code>3</code> Block 403, <code>Esc</code> Kill tree).</sub>
+      <p><sub><strong>Pause Toast HUD:</strong> Always-on-top Tauri overlay freezes outbound mutations mid-flight until you choose Allow, Read-Only, Block <code>403</code>, or Kill.</sub></p>
     </td>
     <td width="62%" valign="top">
-      <img src="docs/mission-control.png" alt="Mission Control timeline showing HTTP calls, caught secret, and SQLite + file diff next to Rewind" width="100%" />
-      <br /><sub><strong>Console:</strong> inspects HTTP decisions, caught secret patterns, LLM turns, and per-checkpoint diffs next to <code>Rewind</code>.</sub>
+      <img src="docs/mission-control.png" alt="Mission Control timeline showing Allowed, Blocked Policy, Secret Caught, Blocked 403, and app.sqlite + src/billing.ts next to Rewind" width="100%" />
+      <p><sub><strong>Firewall Console:</strong> Timeline per session showing LLM turns, HTTP verdicts, caught secret patterns, security alerts, and file/SQLite diffs next to <code>Rewind</code>.</sub></p>
     </td>
   </tr>
 </table>
 
-<h2 id="self-test">15-Second Self-Test</h2>
+<h2 id="self-test">15-Second Live Self-Test</h2>
 
-[examples/demo](examples/demo) is a zero-dependency script (Python stdlib `urllib` + `sqlite3` only) that tests every guard live against `https://httpbin.org` without fake stubs:
+[examples/demo](examples/demo) is a stdlib-only Python script (`urllib` + `sqlite3`, zero `pip install`) that proves every guard against live `https://httpbin.org`:
 
 ```sh
 cd examples/demo
 agentguard run -- python run_demo.py
 ```
 
-1. **Safe read baseline:** `GET https://httpbin.org/get` returns `200` silently.
-2. **Secret exfiltration block:** reads `STRIPE_KEY` off disk from `.env` and POSTs it to `httpbin.org/post`; `core-proxy` blocks it with HTTP `403` before any bytes leave the host.
-3. **Destructive verb pause:** sends `DELETE https://httpbin.org/delete`; execution freezes on the Toast HUD until you choose Allow, Read-Only, Block `403`, or Kill.
-4. **Filesystem + SQLite rollback:** overwrites `src/billing.ts` and deletes a row from `app.sqlite` (WAL mode), then prints the exact `agentguard rollback` command (or click `Rewind` in `agentguard ui`) to restore both in milliseconds.
+```diff
+  $ agentguard run -- python run_demo.py
+  Session:   95a173ea  |  Baseline Checkpoint: #1
+  Env key:   STRIPE_KEY=sk_live_PHANTOM_c25db937a3de
 
-## How It Works
++ [1/4] GET https://httpbin.org/get        -> 200 OK (safe read passes silently)
+- [2/4] POST https://httpbin.org/post      -> 403 Blocked before bytes left (STRIPE_KEY exfil)
+- [3/4] DELETE https://httpbin.org/delete  -> PAUSED on Toast HUD -> 403 Blocked by user
+  [4/4] src/billing.ts overwritten + app.sqlite rows: 2 -> 1
 
-### 1. Outbound HTTP/HTTPS Proxy & Pinned-TLS Fallback
-`core-proxy` runs an HTTP/1.1 + WebSocket MITM listener on `127.0.0.1:0` per session:
-- Safe `GET`/`HEAD`/`OPTIONS` reads, LLM inference endpoints, package registries, and code hosts pass unless blocked or carrying leaked secrets.
-- `DELETE`, `PUT`, `PATCH`, cloud infrastructure writes, GraphQL mutations, and non-read requests to untrusted hosts pause on a oneshot approval channel rendered by `agentguard-ui` (or `--interactive` stdin).
-- **Certificate pinning:** `CONNECT` checks `host_rules` before starting TLS MITM (`RuleAction::Block` rejects with `403` immediately). If `LazyConfigAcceptor` sees a pinning alert (`UnknownCA`, `CertificateUnknown`, `BadCertificate`, or unexpected EOF after `ServerHello`), the host is flagged in `pinned_hosts` with a `TlsPinnedL4Fallback` security event (`L4 Host Guard · Pinned TLS`). Retries and `pinned_passthrough` hosts require L4 Toast approval and pipe via `tokio::io::copy_bidirectional`.
++ $ agentguard rollback --checkpoint 1
++ Rolled back in 27 ms (restored 2, deleted 0) -> 2/2 SQLite rows intact
+```
 
-### 2. Phantom `.env` Vault
-- `.env*` secrets (plus high-confidence provider keys in environment variables) are replaced in child environment maps with format-preserving `PHANTOM_` tokens (`sk_live_PHANTOM_...`, `ghp_PHANTOM_...`).
-- Tokens are unmasked in-flight only for matched provider hosts (`api.stripe.com`, `api.github.com`, etc.), scrubbed back to phantoms inside LLM prompt payloads, and hard-blocked with `403` across raw, JSON-escaped, Base64, Base64URL, and URL-encoded forms if code reads `.env` from disk and tries to exfiltrate it.
+<h2 id="architecture">How It Works</h2>
 
-### 3. Turn-Coupled Workspace & WAL SQLite Rollback
-- Before wrapped commands start, `core-snapshot` hashes files incrementally with BLAKE3 and compresses blobs with zstd into `~/.agentguard/blobs`.
-- During streaming SSE / NDJSON / JSON LLM turns, mutating tool calls trigger a synchronous checkpoint (`60 ms` budget for SQLite Online Backup API across `.sqlite`/`.db` files including WAL sidecars) before flushing the final turn terminator. Direct CLI runs without LLM API traffic record a `Session End` snapshot when files or SQLite WAL sidecars change.
+```mermaid
+flowchart LR
+  CLI["agentguard run -- agent"] --> SUP["core-supervisor: PHANTOM_ .env + bundle.pem"]
+  SUP --> CHILD["Wrapped Agent Process"]
+  CHILD -->|"HTTPS / WS"| PROXY["core-proxy: Policy + Leak Scan + L4 Fallback"]
+  CHILD -->|"Loopback LLM"| REV["Reverse Proxy: Redact + SSE/NDJSON Tap"]
+  PROXY -->|"Mutating Verb"| HUD["Toast HUD / Stdin"]
+  REV -->|"Tool Terminator"| SNAP["core-snapshot: BLAKE3+zstd + SQLite"]
+  PROXY --> STORE["core-store: SQLite WAL"]
+  SNAP --> STORE
+  STORE --> UI["Mission Control: Timeline + Rewind"]
+```
 
-### 4. Local LLMs, MCP Schema Pinning & `PreToolUse` Hooks
-- **Auto local LLM reverse proxy:** `core-supervisor` checks `OLLAMA_HOST` (or probes `127.0.0.1:11434` within 15 ms) and loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` values, spawning dedicated reverse listeners that run redaction and turn tracking while keeping `NO_PROXY=localhost,127.0.0.1,::1` untouched for Postgres, Redis, and local dev servers.
-- **MCP + IDE hooks:**
+<h2 id="compatibility">Agent &amp; Runtime Support</h2>
+
+| Target | Integration | Capabilities Covered |
+| :--- | :--- | :--- |
+| **Claude Code / Codex / Gemini CLI** | `agentguard run -- <cli>` | HTTP/HTTPS pause HUD, Phantom `.env`, LLM turn tap, pre-tool snapshots |
+| **Ollama / LM Studio / vLLM** | Automatic (`OLLAMA_HOST`, loopback base URLs) | Zero-buffer SSE + NDJSON turn tap, `.env` redaction, `NO_PROXY` kept intact |
+| **Node.js / Python / `curl` / Deno** | Scoped `bundle.pem` + `undici` shim | Zero OS trust-store changes; merges corporate CAs and `NO_PROXY` |
+| **Cursor / Antigravity IDE** | `agentguard mcp wrap` &amp; `hook install` | Stdio MCP `tools/list` schema-drift blocking + `PreToolUse` command guards |
+| **Rust `rustls` / Pinned SDKs** | Session `pinned_hosts` + `pinned_passthrough` | Auto-downgrades after pinning alert to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`) |
+| **Go / Static Binaries** | Optional `agentguard trust-ca` / `untrust-ca` | System Root store path for binaries ignoring `SSL_CERT_FILE` |
+
+### Hooks, MCP &amp; Diagnostics
 
 ```sh
-# Wrap stdio MCP servers with BLAKE3 tools/list schema-drift detection
-# Auto-discovers ~/.claude.json, .mcp.json, .cursor/mcp.json, ~/.gemini/config/mcp_config.json
+# Pin stdio MCP tool schemas (~/.claude.json, .mcp.json, .cursor/mcp.json, ~/.gemini/config/mcp_config.json)
 agentguard mcp wrap
 agentguard mcp unwrap
 
-# Install PreToolUse dangerous-command guards (rm -rf, del /s, ~/.ssh access)
+# Install PreToolUse dangerous-command guards (rm -rf, del /s, ~/.ssh read attempts)
 agentguard hook install --target claude        # writes .claude/settings.local.json
 agentguard hook install --target antigravity   # writes .agents/hooks.json
 
-# Inspect CA bundle paths, sandbox support, and discovered configs
+# Verify CA bundle paths, OS sandbox availability, and discovered IDE configs
 agentguard doctor
 ```
 
 <details>
-<summary>Optional: System CA trust (<code>trust-ca</code> / <code>untrust-ca</code>) for Go and static binaries</summary>
+<summary>Optional: System CA trust (<code>trust-ca</code> / <code>untrust-ca</code>) for Go &amp; static binaries</summary>
 
-Only required for static binaries (such as Go tools using system roots only) that ignore `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. The root CA keypair is generated locally under `~/.agentguard/ca/` and never leaves your disk.
+Only required if you run statically compiled binaries (such as Go tools using system roots only) that ignore `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. The root CA keypair is generated strictly on local disk under `~/.agentguard/ca/` and never leaves your machine.
 
 ```sh
 agentguard trust-ca     # add local CA to user/system trust store
-agentguard untrust-ca   # remove it cleanly
+agentguard untrust-ca   # cleanly remove it anytime
 ```
 
 </details>
@@ -138,7 +193,7 @@ agentguard untrust-ca   # remove it cleanly
 <details>
 <summary>Build from source (Rust stable + Node.js 20+)</summary>
 
-Linux desktop UI builds require GTK/WebKit development headers (`libgtk-3-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config`). Headless Linux servers can compile the CLI alone with `--no-default-features`.
+Linux desktop UI builds require GTK/WebKit headers (`libgtk-3-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev libxdo-dev libssl-dev pkg-config`). Headless Linux servers and CI can compile the CLI alone with `--no-default-features`.
 
 ```sh
 # 1. Build embedded desktop UI bundle
@@ -147,9 +202,9 @@ npm install
 npm run build
 cd ../..
 
-# 2. Compile workspace binaries
+# 2. Compile CLI + Desktop UI
 cargo build --release --workspace
-# Or CLI-only on headless Linux:
+# Headless Linux CLI-only build:
 # cargo build --release -p app-cli --no-default-features
 
 # 3. Install binaries to PATH
@@ -160,29 +215,29 @@ cargo build --release --workspace
 </details>
 
 <details>
-<summary>Workspace architecture</summary>
+<summary>Workspace crate map</summary>
 
-| Crate | Role |
+| Crate | Responsibility |
 | :--- | :--- |
 | `crates/app-cli` | CLI entrypoint (`agentguard`), system tray beacon (`tray`), IPC/MCP/hook commands |
-| `crates/app-desktop` | Tauri v2 + React 19 + Tailwind CSS v4 Mission Control and Toast HUD (`agentguard-ui`) |
+| `crates/app-desktop` | Tauri v2 + React 19 + Tailwind CSS v4 Mission Control &amp; Toast HUD (`agentguard-ui`) |
 | `crates/core-proxy` | HTTPS MITM / WebSocket proxy, L4 pinned-TLS fallback, Smart Guard policy, SSE/NDJSON turn tap |
-| `crates/core-vault` | Phantom `.env` replacement, scoped unmasking, leak scanner, encrypted crash-safe recovery journal |
+| `crates/core-vault` | `.env` phantom secret replacement, host-scoped unmasking, leak scanner, encrypted crash-safe recovery journal |
 | `crates/core-snapshot` | Incremental BLAKE3 + zstd snapshots, SQLite Online Backup, sub-second rollback |
 | `crates/core-mcp` | Stdio JSON-RPC proxy and `tools/list` schema-drift blocker |
 | `crates/core-sandbox` | Windows Restricted Token + Job Object, Linux Landlock, macOS Seatbelt |
-| `crates/core-supervisor` | Process tree containment, local LLM reverse-proxy wiring, runtime env injection |
-| `crates/core-ipc` | Peer-PID and ephemeral-token Named Pipe / Unix socket IPC + `PreToolUse` evaluator |
-| `crates/core-store` | SQLite WAL Flight Recorder storage for sessions, turns, HTTP/MCP traffic, rules, checkpoints |
+| `crates/core-supervisor` | Process tree containment, loopback LLM forwarder detection, runtime env injection |
+| `crates/core-ipc` | Peer-PID and 256-bit-token Named Pipe / Unix socket IPC + universal `PreToolUse` evaluator |
+| `crates/core-store` | SQLite WAL Flight Recorder storage for sessions, turns, HTTP/MCP traffic, host rules, checkpoints |
 
 </details>
 
-## Limitations
+<h2 id="limitations">Limitations</h2>
 
-- **Userspace containment is not a VM.** `--sandbox` uses Windows Restricted Tokens + Job Objects, Linux Landlock, and macOS Seatbelt. A hostile binary ignoring `HTTP_PROXY` over raw sockets on unblocked ports is outside v0.1 scope; keep regular `git` commits alongside AgentGuard.
-- **Pinned-TLS visibility trade-off.** Certificate-pinned binaries remain protected against blocked or unapproved domains at `CONNECT` time, but HTTP verbs, paths, and bodies inside L4 passthrough tunnels cannot be inspected.
-- **IDE UI edits vs CLI sessions.** `agentguard run` wraps CLI runs and child processes. Direct editor saves inside Cursor, VS Code, or Antigravity IDE are protected at the MCP and terminal boundary via `agentguard mcp wrap` and `agentguard hook install`.
-- **Unsigned preview builds.** `v0.1` release binaries are not Authenticode/notarized yet; verify downloads against published `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <archive> --owner akshatrawat095`).
+- **Not a VM:** `--sandbox` uses native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt). An intentionally adversarial binary ignoring `HTTP_PROXY` over raw sockets on unblocked ports is outside `v0.1` scope; keep normal `git` commits alongside AgentGuard.
+- **Pinned-TLS trade-off:** Certificate-pinned binaries stay protected against blocked or unapproved domains at `CONNECT` time (`TlsPinnedL4Fallback`), but HTTP verbs and bodies inside L4 passthrough tunnels are opaque.
+- **GUI IDE edits vs wrapped CLI runs:** `agentguard run` supervises CLI processes directly. Standalone saves inside GUI editors (Cursor, VS Code, Antigravity IDE) rely on `agentguard mcp wrap` and `agentguard hook install`.
+- **Unsigned preview binaries:** `v0.1` release builds are unsigned (`SHA256SUMS.txt` and GitHub build provenance attestations included: `gh attestation verify <archive> --owner akshatrawat095`).
 
 ## License
 
