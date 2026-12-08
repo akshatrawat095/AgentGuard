@@ -83,6 +83,7 @@ export function formatHttpDecision(decision: string): string {
   if (decision === "blocked_403") return "Blocked 403";
   if (decision === "hard_block") return "Blocked Policy";
   if (decision === "kill_and_rewind") return "Session Killed";
+  if (decision === "l4_pinned_allow") return "L4 Host Guard · Pinned TLS";
   if (decision === "allow") return "Allowed";
   return decision.replace(/_/g, " ");
 }

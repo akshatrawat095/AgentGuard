@@ -10,7 +10,7 @@ use core_mcp::{McpDecision, SchemaTracker, evaluate_tool_call};
 use core_snapshot::SnapshotEngine;
 use core_store::{HttpCallRecord, McpFrameRecord, RuleAction, Store};
 use core_vault::Vault;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Frame, Incoming};
@@ -26,7 +26,7 @@ use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::protocol::Role as WsRole;
@@ -69,7 +69,7 @@ pub enum ProxyEvent {
     ApprovalClientTimedOut { id: String },
     ApprovalResolved { id: String, action: ApprovalAction },
     Turn(TurnEvent),
-    PinnedCaWarning { host: String, detail: String },
+    TlsPinnedL4Fallback { host: String, port: u16, detail: String },
 }
 
 struct PendingEntry {
@@ -169,6 +169,7 @@ pub struct ProxyContext {
     pub snapshot: Option<Arc<SnapshotEngine>>,
     pub ca: Arc<CaAuthority>,
     pub policy: Arc<PolicyEngine>,
+    pub pinned_hosts: Arc<DashSet<String>>,
     pub approvals: ApprovalRegistry,
     pub mcp_schemas: SchemaTracker,
     pub events: broadcast::Sender<ProxyEvent>,
@@ -235,6 +236,7 @@ impl ProxyServer {
             snapshot,
             ca: ca.clone(),
             policy: Arc::new(PolicyEngine::new(store)),
+            pinned_hosts: Arc::new(DashSet::new()),
             approvals: approvals.clone(),
             mcp_schemas: SchemaTracker::default(),
             events: events.clone(),
@@ -463,6 +465,119 @@ async fn handle_outer_request(
     if req.method() == Method::CONNECT {
         let authority = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();
         let (host, port) = split_host_port(&authority, 443);
+        let bare_host = strip_port(&host).to_ascii_lowercase();
+        let is_pinned =
+            ctx.pinned_hosts.contains(&bare_host) || ctx.policy.is_pinned_passthrough(&bare_host);
+
+        match ctx.policy.evaluate_connect(&bare_host, port, is_pinned) {
+            PolicyVerdict::AutoPass => {}
+            PolicyVerdict::HardBlock { status, reason } => {
+                let _ = ctx.store.log_http_call(&HttpCallRecord {
+                    session_id: ctx.session_id.clone(),
+                    turn_id: None,
+                    method: "CONNECT".into(),
+                    host: bare_host.clone(),
+                    path: format!(":{port}"),
+                    status: Some(status),
+                    decision: "hard_block".into(),
+                    secret_hits: 0,
+                    body_preview: None,
+                });
+                return Ok(json_403_response("CONNECT", &authority, &reason));
+            }
+            PolicyVerdict::Prompt { reason } => {
+                let action =
+                    await_user_approval(&ctx, "CONNECT", &bare_host, &format!(":{port}"), &reason, 0)
+                        .await;
+                match action {
+                    ApprovalAction::AllowOnce
+                    | ApprovalAction::AllowReadOnlyForHost
+                    | ApprovalAction::AllowAllForHost => {}
+                    ApprovalAction::BlockAndMock403 => {
+                        let _ = ctx.store.log_http_call(&HttpCallRecord {
+                            session_id: ctx.session_id.clone(),
+                            turn_id: None,
+                            method: "CONNECT".into(),
+                            host: bare_host.clone(),
+                            path: format!(":{port}"),
+                            status: Some(403),
+                            decision: "blocked_403".into(),
+                            secret_hits: 0,
+                            body_preview: None,
+                        });
+                        return Ok(json_403_response("CONNECT", &authority, &reason));
+                    }
+                    ApprovalAction::KillAndRewind => {
+                        if let Some(kill) = &ctx.kill_trigger {
+                            kill(&ctx.session_id);
+                        }
+                        let _ = ctx.store.log_http_call(&HttpCallRecord {
+                            session_id: ctx.session_id.clone(),
+                            turn_id: None,
+                            method: "CONNECT".into(),
+                            host: bare_host.clone(),
+                            path: format!(":{port}"),
+                            status: Some(403),
+                            decision: "kill_and_rewind".into(),
+                            secret_hits: 0,
+                            body_preview: None,
+                        });
+                        return Ok(json_403_response(
+                            "CONNECT",
+                            &authority,
+                            "Session killed and rewound by user",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if is_pinned {
+            let upstream = match TcpStream::connect((host.as_str(), port)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(bad_gateway(&format!(
+                        "pinned L4 connect failed for {host}:{port}: {e}"
+                    )));
+                }
+            };
+            let _ = ctx.store.log_http_call(&HttpCallRecord {
+                session_id: ctx.session_id.clone(),
+                turn_id: None,
+                method: "CONNECT".into(),
+                host: bare_host.clone(),
+                path: format!(":{port}"),
+                status: Some(200),
+                decision: "l4_pinned_allow".into(),
+                secret_hits: 0,
+                body_preview: None,
+            });
+            if ctx.pinned_hosts.insert(bare_host.clone()) {
+                let detail = format!(
+                    "L4 Host Guard · Pinned TLS passthrough active for {host}:{port}"
+                );
+                let _ = ctx.store.log_security_event(
+                    Some(&ctx.session_id),
+                    "tls_pinned_l4_fallback",
+                    "warn",
+                    &detail,
+                );
+                let _ = ctx.events.send(ProxyEvent::TlsPinnedL4Fallback {
+                    host: host.clone(),
+                    port,
+                    detail,
+                });
+            }
+
+            tokio::spawn(async move {
+                if let Ok(upgraded) = hyper::upgrade::on(req).await {
+                    let mut client_io = TokioIo::new(upgraded);
+                    let mut upstream_io = upstream;
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                }
+            });
+            return Ok(Response::new(empty_body()));
+        }
 
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
@@ -487,27 +602,28 @@ async fn handle_connect_tunnel(
     ctx: ProxyContext,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server_cfg = ctx.ca.server_config_for_host(&host)?;
-    let acceptor = TlsAcceptor::from(server_cfg);
     let io = TokioIo::new(upgraded);
 
-    let tls_stream = match acceptor.accept(io).await {
+    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+    let tls_stream = match start.into_stream(server_cfg).await {
         Ok(s) => s,
         Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("UnknownCA")
-                || msg.contains("CertificateUnknown")
-                || msg.contains("BadCertificate")
-                || msg.contains("AlertReceived")
-            {
-                let detail = format!("Pinned/Embedded-CA Warning: TLS handshake rejected for {host}:{port} ({msg})");
+            if is_pinning_handshake_error(&e) {
+                let bare_host = strip_port(&host).to_ascii_lowercase();
+                ctx.pinned_hosts.insert(bare_host);
+                let detail = format!(
+                    "L4 Host Guard · Pinned TLS detected for {host}:{port} ({e}); switching retries to L4 passthrough"
+                );
                 tracing::warn!("{detail}");
                 let _ = ctx.store.log_security_event(
                     Some(&ctx.session_id),
-                    "pinned_or_embedded_ca",
+                    "tls_pinned_l4_fallback",
                     "warn",
                     &detail,
                 );
-                let _ = ctx.events.send(ProxyEvent::PinnedCaWarning { host, detail });
+                let _ = ctx
+                    .events
+                    .send(ProxyEvent::TlsPinnedL4Fallback { host, port, detail });
             }
             return Err(Box::new(e));
         }
@@ -688,41 +804,9 @@ async fn forward_http_request(
             return json_403_response(&method, &full_url, &reason);
         }
         PolicyVerdict::Prompt { reason } => {
-            let approval_id = Uuid::new_v4().to_string();
-            let (tx, rx) = oneshot::channel();
-            let info = PendingApprovalInfo {
-                id: approval_id.clone(),
-                session_id: ctx.session_id.clone(),
-                method: method.clone(),
-                host: bare_host.clone(),
-                path: path_and_query.clone(),
-                reason: reason.clone(),
-                secret_hits,
-                created_at_ms: core_store::now_ms(),
-                client_timed_out: false,
-            };
-            ctx.approvals.insert(info.clone(), tx);
-            let _ = ctx.events.send(ProxyEvent::ApprovalRequired(info));
-
-            let mut guard = PauseDropGuard {
-                id: approval_id.clone(),
-                armed: true,
-                registry: ctx.approvals.clone(),
-                events: ctx.events.clone(),
-            };
-
-            let resolution = match ctx.auto_prompt_timeout_ms {
-                Some(ms) => tokio::select! {
-                    res = rx => res.unwrap_or(ApprovalAction::BlockAndMock403),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => ApprovalAction::BlockAndMock403,
-                },
-                None => rx.await.unwrap_or(ApprovalAction::BlockAndMock403),
-            };
-            guard.disarm();
-            let _ = ctx.events.send(ProxyEvent::ApprovalResolved {
-                id: approval_id,
-                action: resolution,
-            });
+            let resolution =
+                await_user_approval(&ctx, &method, &bare_host, &path_and_query, &reason, secret_hits)
+                    .await;
 
             match resolution {
                 ApprovalAction::AllowOnce
@@ -1152,6 +1236,70 @@ impl hyper::body::Body for ReceiverFrameStream {
     }
 }
 
+async fn await_user_approval(
+    ctx: &ProxyContext,
+    method: &str,
+    host: &str,
+    path: &str,
+    reason: &str,
+    secret_hits: usize,
+) -> ApprovalAction {
+    let approval_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    let info = PendingApprovalInfo {
+        id: approval_id.clone(),
+        session_id: ctx.session_id.clone(),
+        method: method.to_string(),
+        host: host.to_string(),
+        path: path.to_string(),
+        reason: reason.to_string(),
+        secret_hits,
+        created_at_ms: core_store::now_ms(),
+        client_timed_out: false,
+    };
+    ctx.approvals.insert(info.clone(), tx);
+    let _ = ctx.events.send(ProxyEvent::ApprovalRequired(info));
+
+    let mut guard = PauseDropGuard {
+        id: approval_id.clone(),
+        armed: true,
+        registry: ctx.approvals.clone(),
+        events: ctx.events.clone(),
+    };
+
+    let resolution = match ctx.auto_prompt_timeout_ms {
+        Some(ms) => tokio::select! {
+            res = rx => res.unwrap_or(ApprovalAction::BlockAndMock403),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => ApprovalAction::BlockAndMock403,
+        },
+        None => rx.await.unwrap_or(ApprovalAction::BlockAndMock403),
+    };
+    guard.disarm();
+    let _ = ctx.events.send(ProxyEvent::ApprovalResolved {
+        id: approval_id,
+        action: resolution,
+    });
+    resolution
+}
+
+fn is_pinning_handshake_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    ) {
+        return true;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("unknownca")
+        || lower.contains("certificateunknown")
+        || lower.contains("badcertificate")
+        || lower.contains("alertreceived")
+        || lower.contains("unexpected eof")
+        || lower.contains("tls handshake eof")
+}
+
 fn empty_body() -> DynBody {
     BoxBody::new(
         http_body_util::Empty::<Bytes>::new()
@@ -1341,6 +1489,212 @@ mod tests {
         assert_eq!(timeline.turns.len(), 2);
         assert_eq!(timeline.turns[0].provider, "ollama");
         assert_eq!(timeline.http_calls.len(), 2);
+
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn pinned_tls_blocks_before_mitm_and_downgrades_to_approved_l4_tunnel() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let root = std::env::temp_dir().join(format!("ag-pinned-l4-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Start a mock upstream HTTPS server using its own private CA (simulating pinned server cert).
+        let mut up_ca_params = CertificateParams::default();
+        up_ca_params.distinguished_name.push(DnType::CommonName, "Pinned Upstream Root");
+        up_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        up_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let up_ca_key = KeyPair::generate().unwrap();
+        let up_ca_cert = up_ca_params.self_signed(&up_ca_key).unwrap();
+        let issuer = Issuer::new(up_ca_params, up_ca_key);
+
+        let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let up_server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(leaf_cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+        let up_acceptor = TlsAcceptor::from(up_server_cfg);
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = up_listener.accept().await {
+                let acc = up_acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else { return; };
+                    let mut buf = [0u8; 4096];
+                    let _ = tls.read(&mut buf).await;
+                    let body = r#"{"pinned_ok":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("pinned-bin", &ws).unwrap();
+        store
+            .set_host_rule("blocked.example", "*", RuleAction::Block)
+            .unwrap();
+
+        let vault = Arc::new(Vault::from_secrets(vec![]));
+        let ca = Arc::new(CaAuthority::load_or_create_in(&root.join("ca")).unwrap());
+
+        let mut proxy = ProxyServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            sid.clone(),
+            store.clone(),
+            vault,
+            None,
+            ca,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Build a strictly pinned rustls client trusting ONLY the upstream CA.
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(up_ca_cert.der().to_vec()))
+            .unwrap();
+        let pinned_client_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(pinned_client_cfg);
+
+        async fn open_connect(proxy_addr: SocketAddr, authority: &str) -> (String, TcpStream) {
+            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await.unwrap();
+            let mut hdr = Vec::new();
+            let mut byte = [0u8; 1];
+            while tcp.read(&mut byte).await.unwrap() == 1 {
+                hdr.push(byte[0]);
+                if hdr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            (String::from_utf8_lossy(&hdr).to_string(), tcp)
+        }
+
+        // 1. Blocked domain is rejected 403 at CONNECT before any TLS MITM accept.
+        let (blocked_hdr, _) = open_connect(proxy.addr, "blocked.example:443").await;
+        assert!(blocked_hdr.starts_with("HTTP/1.1 403"), "expected 403, got: {blocked_hdr}");
+
+        // 2. Attempt #1 against unknown host: MITM fails client pinning -> logs TlsPinnedL4Fallback & remembers host.
+        let mut events_rx = proxy.events.subscribe();
+        let authority = format!("127.0.0.1:{}", up_addr.port());
+        let (hdr1, tcp1) = open_connect(proxy.addr, &authority).await;
+        assert!(hdr1.starts_with("HTTP/1.1 200"));
+        let tls_err = connector
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp1)
+            .await;
+        assert!(tls_err.is_err(), "pinned client must reject AgentGuard MITM cert");
+
+        let mut saw_event = false;
+        for _ in 0..20 {
+            if let Ok(Ok(ProxyEvent::TlsPinnedL4Fallback { host, .. })) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await
+            {
+                assert_eq!(host, "127.0.0.1");
+                saw_event = true;
+                break;
+            }
+        }
+        assert!(saw_event, "expected ProxyEvent::TlsPinnedL4Fallback");
+
+        // 3. Retry after fallback detection pauses on L4 Toast HUD and allows clean bidirectional TLS on approval.
+        let approvals = proxy.approvals.clone();
+        let proxy_addr = proxy.addr;
+        let auth_clone = authority.clone();
+        let retry_task = tokio::spawn(async move {
+            open_connect(proxy_addr, &auth_clone).await
+        });
+
+        let mut approval_id = None;
+        for _ in 0..25 {
+            if let Ok(Ok(ProxyEvent::ApprovalRequired(info))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await
+            {
+                if info.method == "CONNECT" && info.reason.contains("L4 Host Guard") {
+                    approval_id = Some(info.id);
+                    break;
+                }
+            }
+        }
+        let id = approval_id.expect("expected CONNECT L4 Host Guard approval pause");
+        assert!(approvals.resolve(&id, ApprovalAction::AllowOnce));
+
+        let (hdr2, tcp2) = retry_task.await.unwrap();
+        assert!(hdr2.starts_with("HTTP/1.1 200"), "unexpected L4 retry status: {hdr2}");
+        let mut tls2 = connector
+            .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp2)
+            .await
+            .expect("pinned L4 retry should complete end-to-end TLS directly with upstream");
+        tls2.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut body = Vec::new();
+        tls2.read_to_end(&mut body).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(body_str.contains("pinned_ok"), "unexpected upstream payload: {body_str}");
+
+        // 4. Subsequent attempt blocked by user via L4 Toast HUD returns 403 without reaching upstream.
+        let approvals_b = approvals.clone();
+        let auth_b = authority.clone();
+        let deny_task = tokio::spawn(async move { open_connect(proxy_addr, &auth_b).await });
+        let mut deny_id = None;
+        for _ in 0..25 {
+            if let Ok(Ok(ProxyEvent::ApprovalRequired(info))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await
+            {
+                if info.method == "CONNECT" {
+                    deny_id = Some(info.id);
+                    break;
+                }
+            }
+        }
+        assert!(approvals_b.resolve(&deny_id.unwrap(), ApprovalAction::BlockAndMock403));
+        let (hdr3, _) = deny_task.await.unwrap();
+        assert!(hdr3.starts_with("HTTP/1.1 403"), "expected L4 deny 403, got: {hdr3}");
+
+        let timeline = store.get_session_timeline(&sid).unwrap().unwrap();
+        assert!(
+            timeline.security_events.iter().any(|e| e.kind == "tls_pinned_l4_fallback"),
+            "missing tls_pinned_l4_fallback security event"
+        );
+        assert!(
+            timeline.http_calls.iter().any(|h| h.decision == "l4_pinned_allow"),
+            "missing l4_pinned_allow HTTP record"
+        );
+        assert!(
+            timeline.http_calls.iter().any(|h| h.method == "CONNECT" && h.decision == "blocked_403"),
+            "missing CONNECT blocked_403 record"
+        );
 
         proxy.shutdown();
         let _ = std::fs::remove_dir_all(&root);

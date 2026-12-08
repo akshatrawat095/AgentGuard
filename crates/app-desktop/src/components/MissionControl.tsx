@@ -489,7 +489,7 @@ export function MissionControl() {
                         </p>
                       ) : (
                         <div>
-                          <div className="grid grid-cols-[58px_72px_132px_1fr_76px] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
+                          <div className="grid grid-cols-[58px_76px_196px_1fr_76px] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
                             <span>Status</span>
                             <span>Method</span>
                             <span>Verdict</span>
@@ -604,22 +604,36 @@ export function MissionControl() {
                           tone="crimson"
                         />
                         <div className="divide-y divide-[#D4C5B2]/80">
-                          {timeline.security_events.map((ev) => (
-                            <div
-                              key={ev.id}
-                              className="px-5 py-3 flex items-baseline justify-between gap-4 text-xs"
-                            >
-                              <div className="flex items-baseline gap-3 min-w-0">
-                                <span className="mono text-[10.5px] font-semibold px-1.5 py-0.5 bg-[#B02531] text-[#FCF8F2] shrink-0">
-                                  {ev.kind.replace(/_/g, " ")}
+                          {timeline.security_events.map((ev) => {
+                            const isPinnedL4 =
+                              ev.kind === "tls_pinned_l4_fallback" ||
+                              ev.kind === "TlsPinnedL4Fallback" ||
+                              ev.kind === "pinned_or_embedded_ca";
+                            return (
+                              <div
+                                key={ev.id}
+                                className="px-5 py-3 flex items-baseline justify-between gap-4 text-xs"
+                              >
+                                <div className="flex items-baseline gap-3 min-w-0">
+                                  <span
+                                    className={`mono text-[10.5px] font-semibold px-2 py-0.5 whitespace-nowrap shrink-0 ${
+                                      isPinnedL4
+                                        ? "bg-[#B45309] text-[#FCF8F2]"
+                                        : "bg-[#B02531] text-[#FCF8F2]"
+                                    }`}
+                                  >
+                                    {isPinnedL4
+                                      ? "L4 Host Guard · Pinned TLS"
+                                      : ev.kind.replace(/_/g, " ")}
+                                  </span>
+                                  <span className="text-[#261913] break-words">{ev.detail}</span>
+                                </div>
+                                <span className="mono text-[11px] text-[#6D5448] shrink-0">
+                                  {formatTime(ev.ts)}
                                 </span>
-                                <span className="text-[#261913] break-words">{ev.detail}</span>
                               </div>
-                              <span className="mono text-[11px] text-[#6D5448] shrink-0">
-                                {formatTime(ev.ts)}
-                              </span>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       </section>
                     )}
@@ -786,6 +800,7 @@ function HttpRow({
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const pinnedL4 = call.decision === "l4_pinned_allow";
   const blocked =
     call.decision.includes("block") ||
     call.decision.includes("kill") ||
@@ -795,6 +810,8 @@ function HttpRow({
   const methodStyle =
     methodUpper === "DELETE" || blocked
       ? "text-[#B02531]"
+      : pinnedL4
+      ? "text-[#B45309]"
       : methodUpper === "GET" || methodUpper === "HEAD"
       ? "text-[#1F6A71]"
       : "text-[#38261E]";
@@ -803,11 +820,11 @@ function HttpRow({
     <div className="text-xs hover:bg-[#F3ECE1]/65 transition-colors">
       <button
         onClick={onToggle}
-        className="w-full grid grid-cols-[58px_72px_132px_1fr_76px] gap-3 px-5 py-3 items-center text-left cursor-pointer"
+        className="w-full grid grid-cols-[58px_76px_196px_1fr_76px] gap-3 px-5 py-3 items-center text-left cursor-pointer"
       >
         <span
           className={`mono font-semibold ${
-            blocked ? "text-[#B02531]" : "text-[#1F6A71]"
+            blocked ? "text-[#B02531]" : pinnedL4 ? "text-[#B45309]" : "text-[#1F6A71]"
           }`}
         >
           {call.status ?? "-"}
@@ -820,6 +837,8 @@ function HttpRow({
             className={`mono text-[10.5px] font-semibold px-2 py-0.5 whitespace-nowrap inline-block ${
               blocked
                 ? "bg-[#B02531] text-[#FCF8F2]"
+                : pinnedL4
+                ? "bg-[#B45309] text-[#FCF8F2]"
                 : "bg-[#1F6A71] text-[#FCF8F2]"
             }`}
           >

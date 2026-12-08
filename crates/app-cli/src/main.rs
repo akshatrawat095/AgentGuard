@@ -444,13 +444,13 @@ async fn cmd_run(
                         kind: kind.into(),
                     });
                 }
-                ProxyEvent::PinnedCaWarning { host, detail } => {
+                ProxyEvent::TlsPinnedL4Fallback { host, detail, .. } => {
                     let _ = ipc_events_tx.send(IpcStreamEvent::SecurityAlert {
-                        kind: "pinned_ca_warning".into(),
+                        kind: "tls_pinned_l4_fallback".into(),
                         severity: "warn".into(),
                         detail: detail.clone(),
                     });
-                    eprintln!("[agentguard] warning ({host}): {detail}");
+                    eprintln!("[agentguard] L4 Host Guard ({host}): {detail}");
                 }
             }
         }

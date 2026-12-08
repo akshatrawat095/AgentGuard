@@ -56,6 +56,7 @@ pub struct PolicyEngine {
     store: Store,
     seen_hosts: Mutex<HashSet<String>>,
     extra_llm_hosts: Vec<String>,
+    pinned_passthrough: Vec<String>,
 }
 
 impl PolicyEngine {
@@ -67,16 +68,65 @@ impl PolicyEngine {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let pinned_passthrough = load_pinned_passthrough();
+
         Self {
             store,
             seen_hosts: Mutex::new(HashSet::new()),
             extra_llm_hosts,
+            pinned_passthrough,
         }
     }
 
     pub fn is_llm_host(&self, host: &str) -> bool {
         let h = strip_port(host).to_ascii_lowercase();
         LLM_HOSTS.contains(&h.as_str()) || self.extra_llm_hosts.iter().any(|x| x == &h)
+    }
+
+    pub fn is_pinned_passthrough(&self, host: &str) -> bool {
+        let bare = strip_port(host).to_ascii_lowercase();
+        self.pinned_passthrough.iter().any(|pat| {
+            if let Some(suffix) = pat.strip_prefix("*.") {
+                bare == suffix || bare.ends_with(&format!(".{suffix}"))
+            } else {
+                bare == *pat
+            }
+        })
+    }
+
+    /// Evaluates host-level L4 CONNECT policy before calling `TlsAcceptor::accept` or piping
+    /// raw bytes for pinned-TLS clients.
+    pub fn evaluate_connect(&self, host: &str, port: u16, session_pinned: bool) -> PolicyVerdict {
+        let bare_host = strip_port(host).to_ascii_lowercase();
+        let is_pinned = session_pinned || self.is_pinned_passthrough(&bare_host);
+
+        if let Ok(Some(rule)) = self.store.lookup_host_rule(&bare_host, "*") {
+            match rule {
+                RuleAction::Block => {
+                    return PolicyVerdict::HardBlock {
+                        status: 403,
+                        reason: format!("Host {bare_host} is blocked by local policy."),
+                    };
+                }
+                RuleAction::Allow => return PolicyVerdict::AutoPass,
+                RuleAction::AllowReadOnly => {
+                    if !is_pinned {
+                        return PolicyVerdict::AutoPass;
+                    }
+                    // Raw L4 tunnels cannot verify HTTP methods, so require L4 approval.
+                }
+            }
+        }
+
+        if is_pinned && !self.is_llm_host(&bare_host) {
+            return PolicyVerdict::Prompt {
+                reason: format!(
+                    "L4 Host Guard · Pinned TLS tunnel to {bare_host}:{port} (TLS payload uninspectable)"
+                ),
+            };
+        }
+
+        PolicyVerdict::AutoPass
     }
 
     pub fn evaluate(
@@ -197,6 +247,10 @@ impl PolicyEngine {
             }
         }
 
+        if is_read {
+            return PolicyVerdict::AutoPass;
+        }
+
         let first_seen = {
             let mut seen = self.seen_hosts.lock().expect("seen_hosts lock poisoned");
             seen.insert(bare_host.clone())
@@ -207,12 +261,8 @@ impl PolicyEngine {
             };
         }
 
-        if is_read {
-            PolicyVerdict::AutoPass
-        } else {
-            PolicyVerdict::Prompt {
-                reason: format!("External write request: {method_upper} https://{bare_host}{path}"),
-            }
+        PolicyVerdict::Prompt {
+            reason: format!("External write request: {method_upper} https://{bare_host}{path}"),
         }
     }
 }
@@ -248,6 +298,34 @@ fn matches_suffix(host: &str, suffixes: &[&str]) -> bool {
     suffixes
         .iter()
         .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+fn load_pinned_passthrough() -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Ok(env_list) = std::env::var("AGENTGUARD_PINNED_PASSTHROUGH") {
+        for item in env_list.split(',') {
+            let h = strip_port(item.trim()).to_ascii_lowercase();
+            if !h.is_empty() && !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+    }
+    let cfg_path = core_store::data_dir().join("config.json");
+    if let Ok(raw) = std::fs::read_to_string(cfg_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = val.get("pinned_passthrough").and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        let h = strip_port(s.trim()).to_ascii_lowercase();
+                        if !h.is_empty() && !hosts.contains(&h) {
+                            hosts.push(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hosts
 }
 
 #[cfg(test)]
@@ -287,6 +365,18 @@ mod tests {
         assert!(matches!(
             pol.evaluate("POST", "evil.example", "/collect", None, Some("GITHUB_TOKEN"), false, None),
             PolicyVerdict::HardBlock { .. }
+        ));
+        assert_eq!(
+            pol.evaluate("GET", "httpbin.org", "/get", None, None, false, None),
+            PolicyVerdict::AutoPass
+        );
+        assert!(matches!(
+            pol.evaluate("DELETE", "httpbin.org", "/delete", None, None, false, None),
+            PolicyVerdict::Prompt { .. }
+        ));
+        assert!(matches!(
+            pol.evaluate_connect("pinned.example", 443, true),
+            PolicyVerdict::Prompt { .. }
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
