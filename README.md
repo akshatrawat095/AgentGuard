@@ -5,11 +5,19 @@
 One CLI wrapper and desktop flight recorder across **Claude Code, Codex, Gemini CLI, Cursor, Antigravity, Aider, and MCP servers** on Windows, macOS, and Linux.
 
 <p align="center">
+  <img src="docs/demo.gif" alt="15-second live AgentGuard demo: GET Allowed, POST .env leak Blocked 403, DELETE paused by Toast HUD, and SQLite + file Rewind in milliseconds" width="880" />
+</p>
+
+<p align="center">
+  <sub>Unedited capture from a fresh session — verify every guard yourself in 15 seconds: <code>cd examples/demo && agentguard run -- python run_demo.py</code></sub>
+</p>
+
+<p align="center">
   <img src="docs/toast-hud.png" alt="Live HTTP Pause Toast HUD blocking DELETE https://httpbin.org/delete" width="490" />
 </p>
 
 <p align="center">
-  <img src="docs/mission-control.png" alt="Mission Control timeline showing LLM turn, HTTP traffic, and rollback snapshots" width="880" />
+  <img src="docs/mission-control.png" alt="Mission Control timeline showing real Allowed, Blocked 403, secret caught, and app.sqlite + src/billing.ts next to Rewind" width="880" />
 </p>
 
 ---
@@ -26,16 +34,14 @@ One CLI wrapper and desktop flight recorder across **Claude Code, Codex, Gemini 
 
 ### 1. Install prebuilt binaries (`Windows x64/ARM64`, `macOS Apple Silicon`, `Linux x64`)
 
-*(Prebuilt downloads activate once you publish a `v*` GitHub Release tag, or run `.\scripts\install.ps1` / `./scripts/install.sh` directly inside a local build.)*
-
 **Windows (PowerShell):**
 ```powershell
-$env:AGENTGUARD_REPO="akshatrawat095/AgentGuard"; irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 ```sh
-AGENTGUARD_REPO="akshatrawat095/AgentGuard" sh -c "$(curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh)"
+curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh | sh
 ```
 
 ### 2. Wrap any agent immediately (no OS trust-store changes required)
@@ -76,7 +82,7 @@ agentguard doctor
 ```
 
 <details>
-<summary>Optional: System CA trust (`trust-ca` / `untrust-ca`) for Go & statically linked binaries</summary>
+<summary>Optional: System CA trust (<code>trust-ca</code> / <code>untrust-ca</code>) for Go &amp; statically linked binaries</summary>
 
 Only needed if you run statically compiled binaries (such as Go tools) that ignore `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`. The root keypair is generated strictly on local disk inside `~/.agentguard/ca/` and never leaves your machine.
 
@@ -115,10 +121,10 @@ cargo build --release --workspace
 
 ## Honest Boundaries & Security Model
 
-- **Not a VM:** `--sandbox` uses native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt) and network rules operate at the local HTTP/HTTPS proxy boundary. Intentionally hostile binaries using raw TCP sockets or hardcoded certificate pinning are not inside a full VM; keep normal `git` commits alongside AgentGuard.
+- **Not a VM:** `--sandbox` uses native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt) and network rules operate at the local HTTP/HTTPS proxy boundary. Binaries that hardcode certificate pinning fall back to explicit L4 Host Guard mode (`TlsPinnedL4Fallback`: domain-level allow/pause/block on `CONNECT`, no HTTP payload inspection); keep normal `git` commits alongside AgentGuard.
 - **Standalone IDE edits vs wrapped commands:** Terminal runs launched via `agentguard run` get full proxy, `.env` vault, and snapshot coverage. Inside desktop IDEs (such as Cursor or Antigravity IDE), use `agentguard mcp wrap` and `agentguard hook install` to protect MCP servers and terminal commands.
-- **Localhost LLMs (Ollama):** Loopback traffic bypasses the proxy via `NO_PROXY` by default. Set `AGENTGUARD_EXTRA_LLM_HOSTS=127.0.0.1,localhost` and route traffic through `HTTP_PROXY` if you want local LLM turn tracking.
-- **Unsigned preview binaries:** Self-built and tagged `v0.1` release binaries are unsigned (`SHA256SUMS.txt` published with every tag release, or compile locally from source).
+- **Localhost LLMs (Ollama, LM Studio, vLLM):** Loopback databases and dev servers stay in `NO_PROXY=localhost,127.0.0.1,::1`, while `OLLAMA_HOST` (or live `127.0.0.1:11434`) and loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` are auto-detected and routed through a dedicated loopback reverse forwarder for `.env` redaction and pre-tool snapshots.
+- **Unsigned preview binaries with cryptographic provenance:** Release binaries are unsigned in `v0.1` and ship with `SHA256SUMS.txt` plus GitHub build provenance attestations (`gh attestation verify <archive> --owner akshatrawat095`).
 
 ---
 
