@@ -1,0 +1,12 @@
+/target/
+**/node_modules/
+crates/app-desktop/dist/
+crates/app-desktop/gen/
+.agentguard/
+tmp/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store
+Thumbs.db

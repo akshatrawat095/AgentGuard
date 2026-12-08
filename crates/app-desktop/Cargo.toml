@@ -1,0 +1,24 @@
+[package]
+name = "app-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agentguard-ui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+core-ipc.workspace = true
+core-snapshot.workspace = true
+core-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.13", features = [] }
+tokio.workspace = true

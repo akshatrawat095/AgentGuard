@@ -1,0 +1,663 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+
+use core_sandbox::{ContainedProcess, SandboxPolicy, default_backend};
+use thiserror::Error;
+use tokio::process::{Child, Command};
+
+#[derive(Debug, Error)]
+pub enum SupervisorError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("empty command")]
+    EmptyCommand,
+    #[error("os process containment error: {0}")]
+    Os(String),
+    #[error("sandbox error: {0}")]
+    Sandbox(#[from] core_sandbox::SandboxError),
+}
+
+pub type Result<T> = std::result::Result<T, SupervisorError>;
+
+const UNDICI_SHIM_JS: &str = include_str!("undici-shim.cjs");
+
+#[derive(Debug, Clone)]
+pub struct LaunchConfig {
+    pub program: String,
+    pub args: Vec<String>,
+    pub workdir: PathBuf,
+    pub proxy_addr: std::net::SocketAddr,
+    pub ca_cert_path: PathBuf,
+    pub env_overrides: HashMap<String, String>,
+    pub extra_env: HashMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+pub struct SupervisorTracker {
+    inner: Arc<Mutex<TrackerState>>,
+}
+
+#[derive(Default)]
+struct TrackerState {
+    sessions: HashMap<String, SupervisedHandle>,
+}
+
+struct SupervisedHandle {
+    #[cfg(windows)]
+    job: Option<JobHandle>,
+    #[cfg(unix)]
+    pgid: u32,
+    root_pid: u32,
+}
+
+impl SupervisorTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_pid_supervised(&self, pid: u32) -> bool {
+        let state = self.inner.lock().expect("tracker lock poisoned");
+        if state.sessions.values().any(|s| s.root_pid == pid) {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            for s in state.sessions.values() {
+                if let Some(job) = &s.job {
+                    if win_is_pid_in_job(pid, job) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(unix)]
+        {
+            unix_is_pid_descendant_of_any(pid, &state.sessions)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    }
+
+    pub fn kill_session(&self, session_id: &str) -> bool {
+        let mut state = self.inner.lock().expect("tracker lock poisoned");
+        let Some(handle) = state.sessions.remove(session_id) else {
+            return false;
+        };
+        drop(state);
+        terminate_handle(handle);
+        true
+    }
+
+    pub fn kill_all(&self) {
+        let mut state = self.inner.lock().expect("tracker lock poisoned");
+        let drained: Vec<_> = state.sessions.drain().map(|(_, h)| h).collect();
+        drop(state);
+        for h in drained {
+            terminate_handle(h);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.inner.lock().expect("tracker lock poisoned").sessions.len()
+    }
+
+    fn register(&self, session_id: String, handle: SupervisedHandle) {
+        let mut state = self.inner.lock().expect("tracker lock poisoned");
+        state.sessions.insert(session_id, handle);
+    }
+
+    pub fn unregister(&self, session_id: &str) {
+        let mut state = self.inner.lock().expect("tracker lock poisoned");
+        state.sessions.remove(session_id);
+    }
+}
+
+pub struct SupervisedChild {
+    inner: SupervisedInner,
+    pub pid: u32,
+    session_id: String,
+    tracker: SupervisorTracker,
+}
+
+enum SupervisedInner {
+    Standard(Child),
+    Contained(Arc<Mutex<Option<ContainedProcess>>>),
+}
+
+impl SupervisedChild {
+    pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
+        let status = match &mut self.inner {
+            SupervisedInner::Standard(c) => c.wait().await?,
+            SupervisedInner::Contained(arc) => {
+                let arc = arc.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = arc.lock().expect("contained lock poisoned");
+                    guard
+                        .as_mut()
+                        .expect("contained process missing")
+                        .wait()
+                        .map_err(SupervisorError::from)
+                })
+                .await
+                .map_err(|e| SupervisorError::Os(e.to_string()))??
+            }
+        };
+        self.tracker.unregister(&self.session_id);
+        Ok(status)
+    }
+
+    pub fn kill_tree(&self) -> bool {
+        if let SupervisedInner::Contained(arc) = &self.inner {
+            if let Some(proc_ref) = arc.lock().expect("contained lock poisoned").as_mut() {
+                let _ = proc_ref.kill();
+            }
+        }
+        self.tracker.kill_session(&self.session_id)
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        self.tracker.unregister(&self.session_id);
+    }
+}
+
+pub fn materialize_undici_shim() -> Result<PathBuf> {
+    let hash = blake3::hash(UNDICI_SHIM_JS.as_bytes());
+    let short = &hash.to_hex()[..12];
+    let dir = core_store::data_dir().join("runtime");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("undici-shim-{short}.cjs"));
+    if !path.exists() {
+        std::fs::write(&path, UNDICI_SHIM_JS.as_bytes())?;
+    }
+    Ok(path)
+}
+
+pub fn build_injected_env(cfg: &LaunchConfig, shim_path: Option<&Path>) -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    let proxy_url = format!("http://{}", cfg.proxy_addr);
+    let ca_str = cfg.ca_cert_path.to_string_lossy().into_owned();
+    let bundle_candidate = cfg.ca_cert_path.with_file_name("bundle.pem");
+    let effective_bundle = if bundle_candidate.is_file() {
+        bundle_candidate.to_string_lossy().into_owned()
+    } else {
+        ca_str.clone()
+    };
+
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        env.insert(key.into(), proxy_url.clone());
+    }
+    let merged_no_proxy = merge_no_proxy(
+        env.get("NO_PROXY")
+            .or_else(|| env.get("no_proxy"))
+            .map(String::as_str),
+    );
+    for key in ["NO_PROXY", "no_proxy"] {
+        env.insert(key.into(), merged_no_proxy.clone());
+    }
+
+    env.insert("NODE_USE_ENV_PROXY".into(), "1".into());
+    let has_user_node_ca = env
+        .get("NODE_EXTRA_CA_CERTS")
+        .is_some_and(|v| !v.trim().is_empty() && v != &ca_str && v != &effective_bundle);
+    env.insert(
+        "NODE_EXTRA_CA_CERTS".into(),
+        if has_user_node_ca {
+            effective_bundle.clone()
+        } else {
+            ca_str
+        },
+    );
+    env.insert("SSL_CERT_FILE".into(), effective_bundle.clone());
+    env.insert("REQUESTS_CA_BUNDLE".into(), effective_bundle.clone());
+    env.insert("CURL_CA_BUNDLE".into(), effective_bundle.clone());
+    env.insert("DENO_CERT".into(), effective_bundle);
+
+    if let Some(shim) = shim_path {
+        // Node's NODE_OPTIONS parser treats backslashes inside quotes as escapes, so force `/`.
+        let fwd = shim.to_string_lossy().replace('\\', "/");
+        let flag = format!(r#"--require="{fwd}""#);
+        let merged = match env.get("NODE_OPTIONS") {
+            Some(existing) if !existing.trim().is_empty() => {
+                if existing.contains(&fwd) {
+                    existing.clone()
+                } else {
+                    format!("{existing} {flag}")
+                }
+            }
+            _ => flag,
+        };
+        env.insert("NODE_OPTIONS".into(), merged);
+    }
+
+    for (k, v) in &cfg.env_overrides {
+        env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &cfg.extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+    env
+}
+
+pub fn spawn_supervised(
+    tracker: &SupervisorTracker,
+    session_id: &str,
+    cfg: &LaunchConfig,
+) -> Result<SupervisedChild> {
+    if cfg.program.trim().is_empty() {
+        return Err(SupervisorError::EmptyCommand);
+    }
+    let shim_path = materialize_undici_shim()?;
+    let env = build_injected_env(cfg, Some(&shim_path));
+
+    let mut cmd = build_platform_command(&cfg.program, &cfg.args, &cfg.workdir, &env);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    #[cfg(windows)]
+    let job = win_create_kill_on_close_job()?;
+
+    let child = cmd.spawn()?;
+    let pid = child.id().unwrap_or(0);
+
+    #[cfg(windows)]
+    {
+        if let Some(raw) = child.raw_handle() {
+            win_assign_handle_to_job(&job, raw)?;
+        }
+        tracker.register(
+            session_id.to_string(),
+            SupervisedHandle {
+                job: Some(job),
+                root_pid: pid,
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        tracker.register(
+            session_id.to_string(),
+            SupervisedHandle {
+                pgid: pid,
+                root_pid: pid,
+            },
+        );
+    }
+
+    Ok(SupervisedChild {
+        inner: SupervisedInner::Standard(child),
+        pid,
+        session_id: session_id.to_string(),
+        tracker: tracker.clone(),
+    })
+}
+
+pub fn spawn_contained_supervised(
+    tracker: &SupervisorTracker,
+    session_id: &str,
+    cfg: &LaunchConfig,
+) -> Result<SupervisedChild> {
+    if cfg.program.trim().is_empty() {
+        return Err(SupervisorError::EmptyCommand);
+    }
+    let shim_path = materialize_undici_shim()?;
+    let env = build_injected_env(cfg, Some(&shim_path));
+    let policy = SandboxPolicy::for_workspace(cfg.workdir.clone(), cfg.proxy_addr);
+    let backend = default_backend();
+    let proc = backend.spawn_contained(&cfg.program, &cfg.args, &env, &policy)?;
+    let pid = proc.pid;
+
+    #[cfg(windows)]
+    tracker.register(
+        session_id.to_string(),
+        SupervisedHandle {
+            job: None,
+            root_pid: pid,
+        },
+    );
+
+    #[cfg(unix)]
+    tracker.register(
+        session_id.to_string(),
+        SupervisedHandle {
+            pgid: pid,
+            root_pid: pid,
+        },
+    );
+
+    Ok(SupervisedChild {
+        inner: SupervisedInner::Contained(Arc::new(Mutex::new(Some(proc)))),
+        pid,
+        session_id: session_id.to_string(),
+        tracker: tracker.clone(),
+    })
+}
+
+/// Launches `agentguard-ui` passing the ephemeral 256-bit `ui_auth_token` solely
+/// via an inherited stdin pipe (never via command-line flags or disk files).
+pub fn spawn_ui_process(
+    ui_bin: &Path,
+    args: &[String],
+    ui_auth_token: &str,
+) -> Result<std::process::Child> {
+    let mut cmd = std::process::Command::new(ui_bin);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = writeln!(stdin, "{ui_auth_token}");
+    }
+    Ok(child)
+}
+
+fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut entries = Vec::new();
+    if let Some(raw) = existing {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && !entries
+                    .iter()
+                    .any(|e: &String| e.eq_ignore_ascii_case(trimmed))
+            {
+                entries.push(trimmed.to_string());
+            }
+        }
+    }
+    for req in ["localhost", "127.0.0.1", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(req)) {
+            entries.push(req.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+fn build_platform_command(
+    program: &str,
+    args: &[String],
+    workdir: &Path,
+    env: &HashMap<String, String>,
+) -> Command {
+    // On Windows, CLIs like claude/codex/gemini are often npm .cmd/.bat shims.
+    #[cfg(windows)]
+    let mut cmd = {
+        let resolved = resolve_windows_program(program);
+        let lower = resolved.to_ascii_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/C").arg(&resolved).args(args);
+            c
+        } else {
+            let mut c = Command::new(&resolved);
+            c.args(args);
+            c
+        }
+    };
+
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+
+    cmd.current_dir(workdir);
+    cmd.env_clear();
+    cmd.envs(env);
+    cmd
+}
+
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> String {
+    let p = Path::new(program);
+    if p.extension().is_some() || p.components().count() > 1 {
+        return program.to_string();
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        let exts = [".exe", ".cmd", ".bat"];
+        for dir in std::env::split_paths(&path_var) {
+            for ext in exts {
+                let candidate = dir.join(format!("{program}{ext}"));
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    program.to_string()
+}
+
+fn terminate_handle(handle: SupervisedHandle) {
+    #[cfg(windows)]
+    {
+        if let Some(job) = handle.job {
+            win_terminate_job(&job);
+            drop(job);
+        }
+    }
+    #[cfg(unix)]
+    {
+        if handle.pgid > 0 {
+            unsafe {
+                libc::kill(-(handle.pgid as i32), libc::SIGTERM);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                libc::kill(-(handle.pgid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    use super::{Result, SupervisorError};
+
+    pub struct JobHandle(pub HANDLE);
+
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn create_kill_on_close_job() -> Result<JobHandle> {
+        unsafe {
+            let job = CreateJobObjectW(None, None)
+                .map_err(|e| SupervisorError::Os(format!("CreateJobObjectW: {e}")))?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .map_err(|e| {
+                let _ = CloseHandle(job);
+                SupervisorError::Os(format!("SetInformationJobObject: {e}"))
+            })?;
+            Ok(JobHandle(job))
+        }
+    }
+
+    pub fn assign_handle_to_job(job: &JobHandle, raw_process: *mut c_void) -> Result<()> {
+        unsafe {
+            AssignProcessToJobObject(job.0, HANDLE(raw_process))
+                .map_err(|e| SupervisorError::Os(format!("AssignProcessToJobObject: {e}")))
+        }
+    }
+
+    pub fn terminate_job(job: &JobHandle) {
+        unsafe {
+            let _ = TerminateJobObject(job.0, 1);
+        }
+    }
+
+    pub fn is_pid_in_job(pid: u32, job: &JobHandle) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut in_job = windows::core::BOOL(0);
+            let ok = IsProcessInJob(proc_h, Some(job.0), &mut in_job).is_ok();
+            let _ = CloseHandle(proc_h);
+            ok && in_job.as_bool()
+        }
+    }
+}
+
+#[cfg(windows)]
+use win_job::{
+    JobHandle, assign_handle_to_job as win_assign_handle_to_job,
+    create_kill_on_close_job as win_create_kill_on_close_job, is_pid_in_job as win_is_pid_in_job,
+    terminate_job as win_terminate_job,
+};
+
+#[cfg(unix)]
+fn unix_is_pid_descendant_of_any(pid: u32, sessions: &HashMap<String, SupervisedHandle>) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    let pgids: Vec<u32> = sessions.values().map(|s| s.pgid).collect();
+    let root_pids: Vec<u32> = sessions.values().map(|s| s.root_pid).collect();
+    let caller_pgid = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if caller_pgid > 0 && pgids.contains(&(caller_pgid as u32)) {
+        return true;
+    }
+
+    // Walk up the parent chain toward PID 1 so reparented/setsid children are caught too.
+    let mut cur = pid;
+    for _ in 0..64 {
+        if root_pids.contains(&cur) {
+            return true;
+        }
+        let Some(ppid) = read_unix_ppid(cur) else {
+            break;
+        };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn read_unix_ppid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let rest = stat.get(rparen + 2..)?;
+    let mut parts = rest.split_whitespace();
+    let _state = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_unix_ppid(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_injection_quotes_forward_slashes_for_spaces() {
+        let cfg = LaunchConfig {
+            program: "node".into(),
+            args: vec![],
+            workdir: PathBuf::from("."),
+            proxy_addr: "127.0.0.1:49999".parse().unwrap(),
+            ca_cert_path: PathBuf::from(r"C:\Users\Test User\.agentguard\ca\root.pem"),
+            env_overrides: HashMap::new(),
+            extra_env: HashMap::new(),
+        };
+        let shim = PathBuf::from(r"C:\Users\Test User\.agentguard\runtime\undici-shim-123.cjs");
+        let env = build_injected_env(&cfg, Some(&shim));
+        let node_opts = env.get("NODE_OPTIONS").unwrap();
+        assert!(node_opts.contains(r#"--require="C:/Users/Test User/.agentguard/runtime/undici-shim-123.cjs""#));
+        assert_eq!(env.get("NODE_USE_ENV_PROXY").unwrap(), "1");
+        assert_eq!(env.get("HTTPS_PROXY").unwrap(), "http://127.0.0.1:49999");
+    }
+
+    #[test]
+    fn merges_corporate_no_proxy_and_prefers_combined_bundle() {
+        let dir = std::env::temp_dir().join(format!("ag-sup-bundle-{}", core_store::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_pem = dir.join("root.pem");
+        let bundle_pem = dir.join("bundle.pem");
+        std::fs::write(&root_pem, "root").unwrap();
+        std::fs::write(&bundle_pem, "bundle").unwrap();
+
+        assert_eq!(
+            merge_no_proxy(Some("*.corp.internal,10.0.0.0/8,localhost")),
+            "*.corp.internal,10.0.0.0/8,localhost,127.0.0.1,::1"
+        );
+
+        let cfg = LaunchConfig {
+            program: "python".into(),
+            args: vec![],
+            workdir: dir.clone(),
+            proxy_addr: "127.0.0.1:49999".parse().unwrap(),
+            ca_cert_path: root_pem,
+            env_overrides: HashMap::new(),
+            extra_env: HashMap::new(),
+        };
+        let env = build_injected_env(&cfg, None);
+        assert_eq!(
+            env.get("SSL_CERT_FILE").unwrap(),
+            &bundle_pem.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            env.get("REQUESTS_CA_BUNDLE").unwrap(),
+            &bundle_pem.to_string_lossy().into_owned()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

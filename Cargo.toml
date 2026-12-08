@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-store",
+    "crates/core-vault",
+    "crates/core-snapshot",
+    "crates/core-mcp",
+    "crates/core-proxy",
+    "crates/core-sandbox",
+    "crates/core-supervisor",
+    "crates/core-ipc",
+    "crates/app-cli",
+    "crates/app-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+core-store = { path = "crates/core-store" }
+core-vault = { path = "crates/core-vault" }
+core-snapshot = { path = "crates/core-snapshot" }
+core-mcp = { path = "crates/core-mcp" }
+core-proxy = { path = "crates/core-proxy" }
+core-sandbox = { path = "crates/core-sandbox" }
+core-supervisor = { path = "crates/core-supervisor" }
+core-ipc = { path = "crates/core-ipc" }
+
+tokio = { version = "1.54", features = ["full"] }
+hyper = { version = "1.12", features = ["full"] }
+hyper-util = { version = "0.1.21", features = ["full"] }
+http-body-util = "0.1.5"
+bytes = "1.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "http1", "http2", "tls12", "logging", "native-tokio"] }
+rustls-pki-types = "1.13"
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "stream", "__rustls-tls"] }
+rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
+blake3 = "1.8"
+zstd = "0.13"
+notify = "9.0"
+ignore = "0.4"
+dashmap = "6.2"
+aho-corasick = "1.1"
+zeroize = { version = "1.9", features = ["derive"] }
+chacha20poly1305 = "0.10"
+rand = "0.8"
+base64 = "0.22"
+urlencoding = "2.1"
+flate2 = "1.1"
+futures-util = "0.3"
+brotli = "9.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+tao = "0.38"
+tray-icon = { version = "0.27", default-features = false, features = ["libappindicator"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.26", features = ["v4"] }
+
+[workspace.dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+]
+
+[workspace.dependencies.libc]
+version = "0.2"

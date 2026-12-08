@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      include_extended_targets:
+        description: "Also build macOS Apple Silicon and Windows ARM64"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  core-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: windows-latest
+            target: windows-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Linux desktop dependencies
+        if: matrix.target == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Build Tauri frontend bundle
+        working-directory: crates/app-desktop
+        run: |
+          npm ci || npm install
+          npm run build
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Check headless Linux CLI (no tray/GTK deps)
+        if: matrix.target == 'linux-x64'
+        run: cargo check -p app-cli --no-default-features
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Linux archives
+        if: matrix.target == 'linux-x64'
+        run: |
+          mkdir -p dist-pkg
+          tar -czf "dist-pkg/agentguard-linux-x86_64.tar.gz" -C target/release agentguard agentguard-ui
+          cargo build --release -p app-cli --no-default-features
+          tar -czf "dist-pkg/agentguard-cli-linux-x86_64.tar.gz" -C target/release agentguard
+
+      - name: Package Windows archive
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-pkg | Out-Null
+          Compress-Archive -Path target/release/agentguard.exe,target/release/agentguard-ui.exe -DestinationPath dist-pkg/agentguard-windows-x86_64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist-pkg/*
+
+  extended-platforms:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: macos-arm64
+          - os: windows-11-arm
+            target: windows-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build Tauri frontend bundle
+        working-directory: crates/app-desktop
+        run: |
+          npm ci || npm install
+          npm run build
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package macOS archive
+        if: matrix.target == 'macos-arm64'
+        run: |
+          mkdir -p dist-pkg
+          tar -czf "dist-pkg/agentguard-macos-aarch64.tar.gz" -C target/release agentguard agentguard-ui
+
+      - name: Package Windows ARM64 archive
+        if: matrix.target == 'windows-arm64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-pkg | Out-Null
+          Compress-Archive -Path target/release/agentguard.exe,target/release/agentguard-ui.exe -DestinationPath dist-pkg/agentguard-windows-aarch64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist-pkg/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [core-platforms, extended-platforms]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

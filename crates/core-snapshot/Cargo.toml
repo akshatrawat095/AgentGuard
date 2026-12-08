@@ -1,0 +1,17 @@
+[package]
+name = "core-snapshot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3.workspace = true
+core-store.workspace = true
+dashmap.workspace = true
+ignore.workspace = true
+notify.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zstd.workspace = true

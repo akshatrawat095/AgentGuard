@@ -1,0 +1,546 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use core_snapshot::SnapshotEngine;
+use core_store::Store;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    TurnStarted {
+        turn_id: i64,
+        turn_seq: i64,
+        provider: String,
+    },
+    ToolCallDetected {
+        turn_id: i64,
+        name: String,
+        mutating: bool,
+        targets: Vec<PathBuf>,
+    },
+    PreToolSnapshot {
+        turn_id: i64,
+        checkpoint_id: i64,
+        elapsed_ms: u64,
+    },
+    TurnCompleted {
+        turn_id: i64,
+        tools: Vec<String>,
+    },
+}
+
+pub fn provider_from_host(host: &str) -> &'static str {
+    let h = host.to_ascii_lowercase();
+    if h.contains("anthropic") {
+        "anthropic"
+    } else if h.contains("openai") {
+        "openai"
+    } else if h.contains("googleapis") || h.contains("google") {
+        "gemini"
+    } else {
+        "custom"
+    }
+}
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "read" | "read_file" | "grep" | "glob" | "ls" | "list_dir" | "find_by_name" | "view_file"
+    ) {
+        return false;
+    }
+    if lower.starts_with("mcp__") {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "bash"
+            | "write"
+            | "edit"
+            | "multiedit"
+            | "notebookedit"
+            | "run_shell_command"
+            | "shell"
+            | "execute"
+            | "write_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "apply_patch"
+            | "delete_file"
+    ) || lower.contains("write")
+        || lower.contains("edit")
+        || lower.contains("bash")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("delete")
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedTool {
+    pub name: String,
+    pub mutating: bool,
+    pub targets: Vec<PathBuf>,
+}
+
+/// Incremental SSE parser for Anthropic, OpenAI Chat/Responses, and Gemini streams.
+/// Forwards every non-terminator chunk immediately without buffering, and holds only
+/// the final terminator event when a mutating tool was seen so a pre-execution snapshot finishes first.
+pub struct SseTurnTap {
+    turn_id: i64,
+    session_id: String,
+    store: Store,
+    snapshot: Option<Arc<SnapshotEngine>>,
+    event_sink: tokio::sync::broadcast::Sender<TurnEvent>,
+    buf: Vec<u8>,
+    tools: Vec<DetectedTool>,
+    /// Tracks streaming tool_use blocks (block_index -> (name, partial_json))
+    active_blocks: HashMap<usize, (String, String)>,
+    completed_logged: bool,
+    snapshot_taken: bool,
+}
+
+impl SseTurnTap {
+    pub fn new(
+        turn_id: i64,
+        turn_seq: i64,
+        provider: &str,
+        session_id: String,
+        store: Store,
+        snapshot: Option<Arc<SnapshotEngine>>,
+        event_sink: tokio::sync::broadcast::Sender<TurnEvent>,
+    ) -> Self {
+        let _ = event_sink.send(TurnEvent::TurnStarted {
+            turn_id,
+            turn_seq,
+            provider: provider.to_string(),
+        });
+        Self {
+            turn_id,
+            session_id,
+            store,
+            snapshot,
+            event_sink,
+            buf: Vec::new(),
+            tools: Vec::new(),
+            active_blocks: HashMap::new(),
+            completed_logged: false,
+            snapshot_taken: false,
+        }
+    }
+
+    /// Processes an incoming SSE byte chunk, returning bytes ready for immediate
+    /// downstream flush. If a mutating tool is active and the final terminator event
+    /// arrives in this chunk, runs the synchronous workspace checkpoint before returning it.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buf.extend_from_slice(chunk);
+        let mut ready = Vec::new();
+
+        while let Some(end_idx) = find_sse_event_boundary(&self.buf) {
+            let raw_event: Vec<u8> = self.buf.drain(..end_idx).collect();
+            let (is_terminator, mutating_now) = self.inspect_sse_event(&raw_event);
+
+            if is_terminator && mutating_now && !self.snapshot_taken {
+                self.run_pre_exec_snapshot();
+            }
+            if is_terminator {
+                self.finalize_turn();
+            }
+            ready.extend_from_slice(&raw_event);
+        }
+
+        // Flush partial non-event bytes only if we are sure no terminator is inside
+        // (text_delta frames end at `\n\n` boundaries so normal tokens flush per SSE event).
+        ready
+    }
+
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut tail = Vec::new();
+        if !self.buf.is_empty() {
+            let rem = std::mem::take(&mut self.buf);
+            let (_, mutating_now) = self.inspect_sse_event(&rem);
+            if mutating_now && !self.snapshot_taken {
+                self.run_pre_exec_snapshot();
+            }
+            tail.extend_from_slice(&rem);
+        } else if self.has_mutating_tool() && !self.snapshot_taken {
+            self.run_pre_exec_snapshot();
+        }
+        self.finalize_turn();
+        tail
+    }
+
+    fn has_mutating_tool(&self) -> bool {
+        self.tools.iter().any(|t| t.mutating)
+    }
+
+    fn inspect_sse_event(&mut self, raw_event: &[u8]) -> (bool, bool) {
+        let text = String::from_utf8_lossy(raw_event);
+        let mut event_name = String::new();
+        let mut data_lines = Vec::new();
+
+        for line in text.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some(ev) = line.strip_prefix("event:") {
+                event_name = ev.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data:") {
+                data_lines.push(d.trim_start());
+            }
+        }
+        let data = data_lines.join("\n");
+        if data.trim().is_empty() {
+            return (false, self.has_mutating_tool());
+        }
+        if data.trim() == "[DONE]" {
+            return (true, self.has_mutating_tool());
+        }
+
+        let mut is_terminator = matches!(
+            event_name.as_str(),
+            "message_stop" | "response.completed"
+        );
+
+        if let Ok(val) = serde_json::from_str::<Value>(&data) {
+            let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(ev_type, "message_stop" | "response.completed") {
+                is_terminator = true;
+            }
+
+            // Anthropic: content_block_start / input_json_delta / content_block_stop
+            if ev_type == "content_block_start" {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(cb) = val.get("content_block") {
+                    if cb.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        if let Some(name) = cb.get("name").and_then(|v| v.as_str()) {
+                            self.active_blocks
+                                .insert(idx, (name.to_string(), String::new()));
+                            self.record_tool(name, None);
+                        }
+                    }
+                }
+            } else if ev_type == "content_block_delta" {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some(delta) = val.get("delta") {
+                    if delta.get("type").and_then(|v| v.as_str()) == Some("input_json_delta") {
+                        if let Some(part) = delta.get("partial_json").and_then(|v| v.as_str()) {
+                            if let Some((_, buf)) = self.active_blocks.get_mut(&idx) {
+                                buf.push_str(part);
+                            }
+                        }
+                    }
+                }
+            } else if ev_type == "content_block_stop" {
+                let idx = val.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if let Some((name, args_json)) = self.active_blocks.remove(&idx) {
+                    if let Ok(args_val) = serde_json::from_str::<Value>(&args_json) {
+                        self.attach_targets(&name, &args_val);
+                    }
+                }
+            }
+
+            // OpenAI Responses: response.output_item.added / done
+            if ev_type == "response.output_item.added" || ev_type == "response.output_item.done" {
+                if let Some(item) = val.get("item") {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                        if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                            let args_val = item
+                                .get("arguments")
+                                .and_then(|a| a.as_str())
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                            self.record_tool(name, args_val.as_ref());
+                        }
+                    }
+                }
+            }
+
+            // OpenAI Chat Completions streaming deltas
+            if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
+                for ch in choices {
+                    if let Some(tcs) = ch
+                        .get("delta")
+                        .and_then(|d| d.get("tool_calls"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                    self.active_blocks
+                                        .entry(idx)
+                                        .or_insert_with(|| (name.to_string(), String::new()));
+                                    self.record_tool(name, None);
+                                }
+                                if let Some(part) = func.get("arguments").and_then(|v| v.as_str()) {
+                                    if let Some((_, buf)) = self.active_blocks.get_mut(&idx) {
+                                        buf.push_str(part);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ch.get("finish_reason").and_then(|v| v.as_str()) == Some("tool_calls") {
+                        let flushed: Vec<_> = self.active_blocks.drain().collect();
+                        for (_, (name, args_json)) in flushed {
+                            if let Ok(args_val) = serde_json::from_str::<Value>(&args_json) {
+                                self.attach_targets(&name, &args_val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Gemini streaming & non-streaming functionCall parts
+            if let Some(cands) = val.get("candidates").and_then(|v| v.as_array()) {
+                for cand in cands {
+                    if let Some(parts) = cand
+                        .get("content")
+                        .and_then(|c| c.get("parts"))
+                        .and_then(|p| p.as_array())
+                    {
+                        for part in parts {
+                            if let Some(fc) = part.get("functionCall") {
+                                if let Some(name) = fc.get("name").and_then(|v| v.as_str()) {
+                                    self.record_tool(name, fc.get("args"));
+                                }
+                            }
+                        }
+                    }
+                    if cand.get("finishReason").and_then(|v| v.as_str()).is_some() {
+                        is_terminator = true;
+                    }
+                }
+            }
+        }
+
+        (is_terminator, self.has_mutating_tool())
+    }
+
+    fn record_tool(&mut self, name: &str, args: Option<&Value>) {
+        let mutating = is_mutating_tool(name);
+        let targets = args.map(extract_target_paths).unwrap_or_default();
+        if !self.tools.iter().any(|t| t.name == name && t.targets == targets) {
+            self.tools.push(DetectedTool {
+                name: name.to_string(),
+                mutating,
+                targets: targets.clone(),
+            });
+            let _ = self.event_sink.send(TurnEvent::ToolCallDetected {
+                turn_id: self.turn_id,
+                name: name.to_string(),
+                mutating,
+                targets,
+            });
+        }
+    }
+
+    fn attach_targets(&mut self, name: &str, args: &Value) {
+        let targets = extract_target_paths(args);
+        if targets.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.tools.iter_mut().rev().find(|t| t.name == name) {
+            for p in targets {
+                if !existing.targets.contains(&p) {
+                    existing.targets.push(p);
+                }
+            }
+        }
+    }
+
+    fn run_pre_exec_snapshot(&mut self) {
+        self.snapshot_taken = true;
+        let Some(snap) = &self.snapshot else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for t in &self.tools {
+            if t.mutating {
+                targets.extend(t.targets.clone());
+            }
+        }
+        if let Ok(outcome) = snap.checkpoint(Some(self.turn_id), "pre_tool_exec", &targets) {
+            let _ = self.event_sink.send(TurnEvent::PreToolSnapshot {
+                turn_id: self.turn_id,
+                checkpoint_id: outcome.checkpoint_id,
+                elapsed_ms: outcome.elapsed_ms,
+            });
+        }
+    }
+
+    fn finalize_turn(&mut self) {
+        if self.completed_logged {
+            return;
+        }
+        self.completed_logged = true;
+        let names: Vec<String> = self.tools.iter().map(|t| t.name.clone()).collect();
+        let _ = self.store.complete_turn(self.turn_id, &names);
+        let _ = self.event_sink.send(TurnEvent::TurnCompleted {
+            turn_id: self.turn_id,
+            tools: names,
+        });
+        let _ = &self.session_id;
+    }
+}
+
+/// Inspects a non-streaming JSON LLM completion (or single WS response frame),
+/// emitting turn events and running a pre-execution snapshot before release if mutating.
+pub fn tap_json_turn_payload(
+    turn_id: i64,
+    turn_seq: i64,
+    provider: &str,
+    session_id: &str,
+    store: &Store,
+    snapshot: Option<&Arc<SnapshotEngine>>,
+    event_sink: &tokio::sync::broadcast::Sender<TurnEvent>,
+    body: &[u8],
+) {
+    let mut tap = SseTurnTap::new(
+        turn_id,
+        turn_seq,
+        provider,
+        session_id.to_string(),
+        store.clone(),
+        snapshot.cloned(),
+        event_sink.clone(),
+    );
+
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        // Anthropic non-streaming response
+        if let Some(blocks) = val.get("content").and_then(|v| v.as_array()) {
+            for b in blocks {
+                if b.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                    if let Some(name) = b.get("name").and_then(|v| v.as_str()) {
+                        tap.record_tool(name, b.get("input"));
+                    }
+                }
+            }
+        }
+        // OpenAI Chat non-streaming response
+        if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
+            for ch in choices {
+                if let Some(tcs) = ch
+                    .get("message")
+                    .and_then(|m| m.get("tool_calls"))
+                    .and_then(|v| v.as_array())
+                {
+                    for tc in tcs {
+                        if let Some(func) = tc.get("function") {
+                            if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                                let args = func
+                                    .get("arguments")
+                                    .and_then(|a| a.as_str())
+                                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                                tap.record_tool(name, args.as_ref());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // OpenAI Responses non-streaming response
+        if let Some(outputs) = val.get("output").and_then(|v| v.as_array()) {
+            for item in outputs {
+                if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        let args = item
+                            .get("arguments")
+                            .and_then(|a| a.as_str())
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        tap.record_tool(name, args.as_ref());
+                    }
+                }
+            }
+        }
+        // Gemini generateContent response
+        if let Some(cands) = val.get("candidates").and_then(|v| v.as_array()) {
+            for cand in cands {
+                if let Some(parts) = cand
+                    .get("content")
+                    .and_then(|c| c.get("parts"))
+                    .and_then(|p| p.as_array())
+                {
+                    for p in parts {
+                        if let Some(fc) = p.get("functionCall") {
+                            if let Some(name) = fc.get("name").and_then(|v| v.as_str()) {
+                                tap.record_tool(name, fc.get("args"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = tap.finish();
+}
+
+fn find_sse_event_boundary(buf: &[u8]) -> Option<usize> {
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some(pos + 2);
+    }
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(pos + 4);
+    }
+    None
+}
+
+fn extract_target_paths(args: &Value) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for key in ["file_path", "path", "TargetFile", "filename"] {
+        if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                paths.push(PathBuf::from(s));
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_tap_streams_text_immediately_and_holds_terminator_on_bash() {
+        let dir = std::env::temp_dir().join(format!("ag-tap-{}", core_store::now_ms()));
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src/app.rs"), "fn main() {}\n").unwrap();
+
+        let store = Store::open(&dir.join("db.sqlite")).unwrap();
+        let sid = store.start_session("claude", &ws).unwrap();
+        let tid = store.start_turn(&sid, 1, "anthropic").unwrap();
+        let snap = Arc::new(SnapshotEngine::open(ws.clone(), sid.clone(), store.clone()).unwrap());
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+
+        let mut tap = SseTurnTap::new(tid, 1, "anthropic", sid, store.clone(), Some(snap), tx);
+
+        let text_chunk = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+        let out1 = tap.feed(text_chunk);
+        assert_eq!(out1, text_chunk);
+
+        let tool_chunk = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\"}}\n\n";
+        let out2 = tap.feed(tool_chunk);
+        assert_eq!(out2, tool_chunk);
+
+        let stop_chunk = b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let out3 = tap.feed(stop_chunk);
+        assert_eq!(out3, stop_chunk);
+
+        // Verify checkpoint was recorded for the turn before terminator release.
+        let cp = store.get_checkpoint_for_turn(tid).unwrap();
+        assert_eq!(cp.label, "pre_tool_exec");
+
+        let mut saw_snap = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, TurnEvent::PreToolSnapshot { .. }) {
+                saw_snap = true;
+            }
+        }
+        assert!(saw_snap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
