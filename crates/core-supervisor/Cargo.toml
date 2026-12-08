@@ -9,7 +9,6 @@ core-sandbox.workspace = true
 core-store.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
