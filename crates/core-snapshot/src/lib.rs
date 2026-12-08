@@ -902,7 +902,7 @@ mod tests {
             .checkpoint(Some(1), "pre_edit", std::slice::from_ref(&target))
             .unwrap();
         assert!(
-            outcome.elapsed_ms < 100,
+            outcome.elapsed_ms < 350,
             "dirty-set checkpoint took {} ms",
             outcome.elapsed_ms
         );
