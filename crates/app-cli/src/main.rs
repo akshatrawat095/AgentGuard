@@ -458,6 +458,10 @@ async fn cmd_run(
 
     let mut extra_env = HashMap::new();
     extra_env.insert("AGENTGUARD_SESSION_ID".into(), session_id.clone());
+    extra_env.insert(
+        "AGENTGUARD_BASELINE_CHECKPOINT".into(),
+        base_cp.checkpoint_id.to_string(),
+    );
 
     let local_llms = detect_local_llm_targets();
     let mut local_llm_ports = Vec::new();
@@ -531,6 +535,8 @@ async fn cmd_run(
     }
     proxy.shutdown();
     let _ = restore_session_files(&session_id);
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let _ = snapshot.checkpoint_if_changed(None, "session_end", &[]);
     let _ = store.end_session(&session_id, if exit_code == 0 { "exited" } else { "error" });
 
     let http_count = store.count_http_calls(&session_id).unwrap_or(0);

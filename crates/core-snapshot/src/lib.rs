@@ -141,13 +141,40 @@ impl SnapshotEngine {
         Ok(())
     }
 
+    pub fn dirty_count(&self) -> usize {
+        self.dirty_paths.len() + usize::from(self.watch_overflow.load(Ordering::Acquire))
+    }
+
     pub fn checkpoint(
         &self,
         turn_id: Option<i64>,
         label: &str,
         explicit_targets: &[PathBuf],
     ) -> Result<CheckpointOutcome> {
+        self.checkpoint_inner(turn_id, label, explicit_targets, false)?
+            .ok_or_else(|| SnapshotError::Io(std::io::Error::new(std::io::ErrorKind::Other, "unreachable")))
+    }
+
+    pub fn checkpoint_if_changed(
+        &self,
+        turn_id: Option<i64>,
+        label: &str,
+        explicit_targets: &[PathBuf],
+    ) -> Result<Option<CheckpointOutcome>> {
+        self.checkpoint_inner(turn_id, label, explicit_targets, true)
+    }
+
+    fn checkpoint_inner(
+        &self,
+        turn_id: Option<i64>,
+        label: &str,
+        explicit_targets: &[PathBuf],
+        only_if_changed: bool,
+    ) -> Result<Option<CheckpointOutcome>> {
         let started = Instant::now();
+        if only_if_changed && explicit_targets.is_empty() && self.dirty_count() == 0 {
+            return Ok(None);
+        }
         let overflowed = self.watch_overflow.swap(false, Ordering::AcqRel);
 
         let candidates: Vec<PathBuf> = if overflowed {
@@ -173,13 +200,18 @@ impl SnapshotEngine {
 
         let mut db_candidates = Vec::new();
         let mut files_hashed = 0usize;
+        let mut any_changed = false;
 
         {
             let mut guard = self.manifest.lock().expect("manifest lock poisoned");
             if overflowed {
                 // Prune files deleted before overflow recovery.
                 let live: HashSet<PathBuf> = candidates.iter().cloned().collect();
+                let before_len = guard.len();
                 guard.retain(|k, _| live.contains(k));
+                if guard.len() != before_len {
+                    any_changed = true;
+                }
             }
 
             for abs in candidates {
@@ -187,22 +219,35 @@ impl SnapshotEngine {
                     continue;
                 }
                 if !abs.exists() {
-                    guard.remove(&abs);
+                    if guard.remove(&abs).is_some() {
+                        any_changed = true;
+                    }
                     continue;
                 }
                 if !abs.is_file() {
                     continue;
                 }
                 if is_sqlite_sidecar(&abs) {
+                    if let Some(parent_db) = sqlite_db_from_sidecar(&abs) {
+                        if parent_db.is_file() && !db_candidates.contains(&parent_db) {
+                            db_candidates.push(parent_db);
+                        }
+                    }
                     continue;
                 }
                 if is_sqlite_db(&abs) {
-                    db_candidates.push(abs);
+                    if !db_candidates.contains(&abs) {
+                        db_candidates.push(abs);
+                    }
                     continue;
                 }
                 if let Ok(Some((meta, hashed))) = capture_file(&abs, &self.blobs_dir, false) {
                     if hashed {
                         files_hashed += 1;
+                    }
+                    let prev_hash = guard.get(&abs).map(|m| m.blake3.as_str());
+                    if prev_hash != Some(meta.blake3.as_str()) {
+                        any_changed = true;
                     }
                     guard.insert(abs, meta);
                 }
@@ -234,6 +279,9 @@ impl SnapshotEngine {
                 Ok(meta) => {
                     files_hashed += 1;
                     let mut guard = self.manifest.lock().expect("manifest lock poisoned");
+                    if guard.get(&db_path).map(|m| m.blake3.as_str()) != Some(meta.blake3.as_str()) {
+                        any_changed = true;
+                    }
                     guard.insert(db_path, meta);
                     db_states.push(DbStateEntry {
                         rel_path: rel,
@@ -243,6 +291,7 @@ impl SnapshotEngine {
                     });
                 }
                 Err(reason) => {
+                    any_changed = true;
                     db_states.push(DbStateEntry {
                         rel_path: rel.clone(),
                         status: DbBackupStatus::AsyncPending,
@@ -252,6 +301,10 @@ impl SnapshotEngine {
                     async_retries.push((db_path, rel, size));
                 }
             }
+        }
+
+        if only_if_changed && !any_changed {
+            return Ok(None);
         }
 
         let serializable_manifest = self.build_serializable_manifest();
@@ -269,12 +322,12 @@ impl SnapshotEngine {
             self.spawn_async_db_retry(checkpoint_id, async_retries, db_states.clone());
         }
 
-        Ok(CheckpointOutcome {
+        Ok(Some(CheckpointOutcome {
             checkpoint_id,
             elapsed_ms: started.elapsed().as_millis() as u64,
             files_hashed,
             db_states,
-        })
+        }))
     }
 
     fn spawn_async_db_retry(
@@ -562,6 +615,16 @@ fn is_sqlite_sidecar(path: &Path) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
+}
+
+fn sqlite_db_from_sidecar(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Some(base) = raw.strip_suffix(suffix) {
+            return Some(PathBuf::from(base));
+        }
+    }
+    None
 }
 
 fn remove_sqlite_sidecars(db_path: &Path) {

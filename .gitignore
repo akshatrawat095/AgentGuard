@@ -6,6 +6,7 @@ crates/app-desktop/gen/
 tmp/
 *.log
 *.sqlite
+!examples/demo/app.sqlite
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store

@@ -71,6 +71,7 @@ export function formatProviderName(provider: string): string {
 
 export function formatCheckpointLabel(label: string): string {
   if (label === "session_start") return "Baseline";
+  if (label === "session_end") return "Session End";
   if (label === "pre_tool_exec") return "Pre-Tool Guard";
   if (label === "pre_rollback") return "Safety Backup";
   if (label.startsWith("pre_rollback_to_")) {
