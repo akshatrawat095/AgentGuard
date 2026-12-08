@@ -2,7 +2,7 @@
 set -eu
 
 INSTALL_DIR="${AGENTGUARD_INSTALL_DIR:-$HOME/.local/bin}"
-REPO="${AGENTGUARD_REPO:-}"
+REPO="${AGENTGUARD_REPO:-akshatrawat095/AgentGuard}"
 SCRIPT_DIR=""
 if [ -n "${0:-}" ] && [ -f "$0" ]; then
   SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

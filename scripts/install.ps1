@@ -1,7 +1,7 @@
 param(
   [string]$InstallDir = "$env:LOCALAPPDATA\AgentGuard\bin",
   [string]$SourceDir = "",
-  [string]$Repo = $(if ($env:AGENTGUARD_REPO) { $env:AGENTGUARD_REPO } else { "" })
+  [string]$Repo = $(if ($env:AGENTGUARD_REPO) { $env:AGENTGUARD_REPO } else { "akshatrawat095/AgentGuard" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,7 +21,7 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
     Copy-Item -Force $UiExe (Join-Path $InstallDir "agentguard-ui.exe")
   }
 } elseif (-not [string]::IsNullOrWhiteSpace($Repo)) {
-  $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64" } else { "x86_64" }
+  $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "aarch64" } else { "x86_64" }
   $Url = "https://github.com/$Repo/releases/latest/download/agentguard-windows-$Arch.zip"
   $TmpZip = Join-Path $env:TEMP "agentguard-$PID.zip"
   Write-Host "Downloading $Url ..."

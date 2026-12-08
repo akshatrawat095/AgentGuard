@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: windows-latest
+            target: windows-x64
+          - os: macos-latest
+            target: macos-arm64
+          - os: windows-11-arm
+            target: windows-arm64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout SHA-256 repository
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')
+          git init --object-format=sha256
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH}" fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Linux desktop dependencies
+        if: matrix.target == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Build Tauri frontend bundle
+        working-directory: crates/app-desktop
+        run: |
+          npm ci || npm install
+          npm run build
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Check headless Linux CLI (no tray/GTK deps)
+        if: matrix.target == 'linux-x64'
+        run: cargo check -p app-cli --no-default-features
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package Linux archives
+        if: matrix.target == 'linux-x64'
+        run: |
+          mkdir -p dist-pkg
+          tar -czf "dist-pkg/agentguard-linux-x86_64.tar.gz" -C target/release agentguard agentguard-ui
+          cargo build --release -p app-cli --no-default-features
+          tar -czf "dist-pkg/agentguard-cli-linux-x86_64.tar.gz" -C target/release agentguard
+
+      - name: Package macOS archive
+        if: matrix.target == 'macos-arm64'
+        run: |
+          mkdir -p dist-pkg
+          tar -czf "dist-pkg/agentguard-macos-aarch64.tar.gz" -C target/release agentguard agentguard-ui
+
+      - name: Package Windows x64 archive
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-pkg | Out-Null
+          Compress-Archive -Path target/release/agentguard.exe,target/release/agentguard-ui.exe -DestinationPath dist-pkg/agentguard-windows-x86_64.zip -Force
+
+      - name: Package Windows ARM64 archive
+        if: matrix.target == 'windows-arm64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-pkg | Out-Null
+          Compress-Archive -Path target/release/agentguard.exe,target/release/agentguard-ui.exe -DestinationPath dist-pkg/agentguard-windows-aarch64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist-pkg/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
