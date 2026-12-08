@@ -34,7 +34,9 @@ pub enum TurnEvent {
 
 pub fn provider_from_host(host: &str) -> &'static str {
     let h = host.to_ascii_lowercase();
-    if h.contains("anthropic") {
+    if h.contains("ollama") || h.ends_with(":11434") {
+        "ollama"
+    } else if h.contains("anthropic") {
         "anthropic"
     } else if h.contains("openai") {
         "openai"
@@ -157,11 +159,37 @@ impl SseTurnTap {
         ready
     }
 
+    /// Processes an incoming NDJSON chunk (e.g. Ollama `/api/chat` streaming),
+    /// flushing each newline-delimited frame immediately while holding `"done": true`
+    /// only long enough to capture a synchronous pre-tool snapshot.
+    pub fn feed_ndjson(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.buf.extend_from_slice(chunk);
+        let mut ready = Vec::new();
+
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let (is_done, mutating_now) = self.inspect_ndjson_line(&line);
+            if is_done && mutating_now && !self.snapshot_taken {
+                self.run_pre_exec_snapshot();
+            }
+            if is_done {
+                self.finalize_turn();
+            }
+            ready.extend_from_slice(&line);
+        }
+
+        ready
+    }
+
     pub fn finish(&mut self) -> Vec<u8> {
         let mut tail = Vec::new();
         if !self.buf.is_empty() {
             let rem = std::mem::take(&mut self.buf);
-            let (_, mutating_now) = self.inspect_sse_event(&rem);
+            let mutating_now = if rem.trim_ascii_start().starts_with(b"{") {
+                self.inspect_ndjson_line(&rem).1
+            } else {
+                self.inspect_sse_event(&rem).1
+            };
             if mutating_now && !self.snapshot_taken {
                 self.run_pre_exec_snapshot();
             }
@@ -171,6 +199,28 @@ impl SseTurnTap {
         }
         self.finalize_turn();
         tail
+    }
+
+    fn inspect_ndjson_line(&mut self, line: &[u8]) -> (bool, bool) {
+        let Ok(val) = serde_json::from_slice::<Value>(line) else {
+            return (false, self.has_mutating_tool());
+        };
+        if let Some(tcs) = val
+            .get("message")
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|v| v.as_array())
+        {
+            for tc in tcs {
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                        let args = parse_tool_arguments(func.get("arguments"));
+                        self.record_tool(name, args.as_ref());
+                    }
+                }
+            }
+        }
+        let is_done = val.get("done").and_then(|v| v.as_bool()) == Some(true);
+        (is_done, self.has_mutating_tool())
     }
 
     fn has_mutating_tool(&self) -> bool {
@@ -429,13 +479,25 @@ pub fn tap_json_turn_payload(
                     for tc in tcs {
                         if let Some(func) = tc.get("function") {
                             if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
-                                let args = func
-                                    .get("arguments")
-                                    .and_then(|a| a.as_str())
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                                let args = parse_tool_arguments(func.get("arguments"));
                                 tap.record_tool(name, args.as_ref());
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Ollama native `/api/chat` non-streaming response
+        if let Some(tcs) = val
+            .get("message")
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|v| v.as_array())
+        {
+            for tc in tcs {
+                if let Some(func) = tc.get("function") {
+                    if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                        let args = parse_tool_arguments(func.get("arguments"));
+                        tap.record_tool(name, args.as_ref());
                     }
                 }
             }
@@ -475,6 +537,14 @@ pub fn tap_json_turn_payload(
     }
 
     let _ = tap.finish();
+}
+
+fn parse_tool_arguments(raw: Option<&Value>) -> Option<Value> {
+    let val = raw?;
+    match val {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+        other => Some(other.clone()),
+    }
 }
 
 fn find_sse_event_boundary(buf: &[u8]) -> Option<usize> {

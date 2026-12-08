@@ -18,7 +18,8 @@ use core_proxy::{ApprovalAction, ApprovalRegistry, CaAuthority, ProxyEvent, Prox
 use core_snapshot::{SnapshotEngine, rollback_to_checkpoint, rollback_to_turn};
 use core_store::{RuleAction, Store};
 use core_supervisor::{
-    LaunchConfig, SupervisorTracker, spawn_contained_supervised, spawn_supervised, spawn_ui_process,
+    LaunchConfig, SupervisorTracker, detect_local_llm_targets, format_local_llm_env_value,
+    spawn_contained_supervised_with_ports, spawn_supervised, spawn_ui_process,
 };
 use core_vault::{IsolationMode, Vault, recover_pending_sessions, restore_session_files};
 
@@ -458,6 +459,28 @@ async fn cmd_run(
     let mut extra_env = HashMap::new();
     extra_env.insert("AGENTGUARD_SESSION_ID".into(), session_id.clone());
 
+    let local_llms = detect_local_llm_targets();
+    let mut local_llm_ports = Vec::new();
+    for target in &local_llms {
+        match proxy
+            .spawn_local_llm_forwarder(&target.upstream_origin, &target.provider)
+            .await
+        {
+            Ok(fwd_addr) => {
+                extra_env.insert(
+                    target.env_var.clone(),
+                    format_local_llm_env_value(fwd_addr.port(), target),
+                );
+                if !local_llm_ports.contains(&fwd_addr.port()) {
+                    local_llm_ports.push(fwd_addr.port());
+                }
+            }
+            Err(e) => {
+                tracing::warn!("local LLM reverse proxy failed for {}: {e}", target.env_var);
+            }
+        }
+    }
+
     let launch_cfg = LaunchConfig {
         program,
         args,
@@ -468,7 +491,7 @@ async fn cmd_run(
         extra_env,
     };
     let mut child = if sandbox {
-        spawn_contained_supervised(&tracker, &session_id, &launch_cfg)?
+        spawn_contained_supervised_with_ports(&tracker, &session_id, &launch_cfg, &local_llm_ports)?
     } else {
         spawn_supervised(&tracker, &session_id, &launch_cfg)?
     };

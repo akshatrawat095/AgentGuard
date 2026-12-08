@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use core_sandbox::{ContainedProcess, SandboxPolicy, default_backend};
 use thiserror::Error;
@@ -23,6 +25,158 @@ pub enum SupervisorError {
 pub type Result<T> = std::result::Result<T, SupervisorError>;
 
 const UNDICI_SHIM_JS: &str = include_str!("undici-shim.cjs");
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalLlmTarget {
+    pub env_var: String,
+    pub upstream_origin: String,
+    pub base_path: String,
+    pub provider: String,
+}
+
+/// Detects local loopback LLM runtimes (`OLLAMA_HOST` or live `127.0.0.1:11434`,
+/// plus loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) so they can be routed
+/// through dedicated reverse listeners while `NO_PROXY` keeps local apps untouched.
+pub fn detect_local_llm_targets() -> Vec<LocalLlmTarget> {
+    detect_local_llm_targets_with(
+        |k| std::env::var(k).ok(),
+        |addr| TcpStream::connect_timeout(&addr, Duration::from_millis(15)).is_ok(),
+    )
+}
+
+pub fn detect_local_llm_targets_with<F, P>(get_env: F, probe_tcp: P) -> Vec<LocalLlmTarget>
+where
+    F: Fn(&str) -> Option<String>,
+    P: Fn(SocketAddr) -> bool,
+{
+    let mut out = Vec::new();
+
+    if let Some(raw_ollama) = get_env("OLLAMA_HOST").filter(|s| !s.trim().is_empty()) {
+        if let Some((upstream_origin, base_path)) = parse_loopback_origin(&raw_ollama, "http", 11434) {
+            out.push(LocalLlmTarget {
+                env_var: "OLLAMA_HOST".into(),
+                upstream_origin,
+                base_path,
+                provider: "ollama".into(),
+            });
+        }
+    } else if probe_tcp(SocketAddr::from(([127, 0, 0, 1], 11434))) {
+        out.push(LocalLlmTarget {
+            env_var: "OLLAMA_HOST".into(),
+            upstream_origin: "http://127.0.0.1:11434".into(),
+            base_path: String::new(),
+            provider: "ollama".into(),
+        });
+    }
+
+    for (env_var, provider) in [
+        ("OPENAI_BASE_URL", "openai"),
+        ("ANTHROPIC_BASE_URL", "anthropic"),
+    ] {
+        if let Some(raw) = get_env(env_var).filter(|s| !s.trim().is_empty()) {
+            if let Some((upstream_origin, base_path)) = parse_loopback_origin(&raw, "http", 80) {
+                out.push(LocalLlmTarget {
+                    env_var: env_var.into(),
+                    upstream_origin,
+                    base_path,
+                    provider: provider.into(),
+                });
+            }
+        }
+    }
+
+    out
+}
+
+pub fn format_local_llm_env_value(local_proxy_port: u16, target: &LocalLlmTarget) -> String {
+    format!("http://127.0.0.1:{local_proxy_port}{}", target.base_path)
+}
+
+fn parse_loopback_origin(
+    raw: &str,
+    default_scheme: &str,
+    default_port: u16,
+) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        (default_scheme, trimmed)
+    };
+
+    let (authority, tail) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
+
+    let scheme_default_port = if default_scheme == scheme {
+        default_port
+    } else if scheme == "https" {
+        443
+    } else {
+        80
+    };
+
+    let (host, port) = split_authority_host_port(authority, scheme_default_port)?;
+    let lower_host = host.to_ascii_lowercase();
+    let connect_host = match lower_host.as_str() {
+        "127.0.0.1" | "localhost" | "0.0.0.0" | "::" => lower_host
+            .as_str()
+            .eq("0.0.0.0")
+            .then_some("127.0.0.1")
+            .or_else(|| lower_host.as_str().eq("::").then_some("127.0.0.1"))
+            .unwrap_or(&lower_host)
+            .to_string(),
+        "::1" | "[::1]" => "[::1]".to_string(),
+        _ => return None,
+    };
+
+    let base_path = tail.trim_end_matches('/').to_string();
+    Some((format!("{scheme}://{connect_host}:{port}"), base_path))
+}
+
+fn split_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let host = &after_bracket[..end];
+        let rest = after_bracket[end + 1..].trim();
+        let port = if let Some(p) = rest.strip_prefix(':') {
+            p.parse::<u16>().ok()?
+        } else if rest.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        return Some((format!("[{host}]"), port));
+    }
+
+    if authority == "::1" || authority == "::" {
+        return Some((authority.to_string(), default_port));
+    }
+    if let Some(port_only) = authority.strip_prefix(':') {
+        let port = port_only.parse::<u16>().ok()?;
+        return Some(("127.0.0.1".into(), port));
+    }
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if !h.contains(':') {
+            let port = p.parse::<u16>().ok()?;
+            return Some((h.to_string(), port));
+        }
+    }
+    Some((authority.to_string(), default_port))
+}
 
 #[derive(Debug, Clone)]
 pub struct LaunchConfig {
@@ -318,12 +472,22 @@ pub fn spawn_contained_supervised(
     session_id: &str,
     cfg: &LaunchConfig,
 ) -> Result<SupervisedChild> {
+    spawn_contained_supervised_with_ports(tracker, session_id, cfg, &[])
+}
+
+pub fn spawn_contained_supervised_with_ports(
+    tracker: &SupervisorTracker,
+    session_id: &str,
+    cfg: &LaunchConfig,
+    extra_allowed_ports: &[u16],
+) -> Result<SupervisedChild> {
     if cfg.program.trim().is_empty() {
         return Err(SupervisorError::EmptyCommand);
     }
     let shim_path = materialize_undici_shim()?;
     let env = build_injected_env(cfg, Some(&shim_path));
-    let policy = SandboxPolicy::for_workspace(cfg.workdir.clone(), cfg.proxy_addr);
+    let policy = SandboxPolicy::for_workspace(cfg.workdir.clone(), cfg.proxy_addr)
+        .with_extra_allowed_ports(extra_allowed_ports.to_vec());
     let backend = default_backend();
     let proc = backend.spawn_contained(&cfg.program, &cfg.args, &env, &policy)?;
     let pid = proc.pid;
@@ -659,5 +823,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_local_llm_targets_and_rewrites_only_loopback_vars() {
+        let map: HashMap<String, String> = [
+            ("OLLAMA_HOST".into(), "http://localhost:11434".into()),
+            ("OPENAI_BASE_URL".into(), "http://127.0.0.1:1234/v1/".into()),
+            ("ANTHROPIC_BASE_URL".into(), "https://api.anthropic.com/v1".into()),
+        ]
+        .into_iter()
+        .collect();
+
+        let targets = detect_local_llm_targets_with(|k| map.get(k).cloned(), |_| false);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].env_var, "OLLAMA_HOST");
+        assert_eq!(targets[0].upstream_origin, "http://localhost:11434");
+        assert_eq!(format_local_llm_env_value(49152, &targets[0]), "http://127.0.0.1:49152");
+
+        assert_eq!(targets[1].env_var, "OPENAI_BASE_URL");
+        assert_eq!(targets[1].upstream_origin, "http://127.0.0.1:1234");
+        assert_eq!(
+            format_local_llm_env_value(49153, &targets[1]),
+            "http://127.0.0.1:49153/v1"
+        );
+
+        // When OLLAMA_HOST is unset, live TCP listener on 127.0.0.1:11434 is auto-detected.
+        let probed = detect_local_llm_targets_with(|_| None, |addr| addr.port() == 11434);
+        assert_eq!(probed.len(), 1);
+        assert_eq!(probed[0].env_var, "OLLAMA_HOST");
+        assert_eq!(probed[0].upstream_origin, "http://127.0.0.1:11434");
+
+        // When 11434 is unreachable and env is empty, nothing is injected.
+        let empty = detect_local_llm_targets_with(|_| None, |_| false);
+        assert!(empty.is_empty());
+
+        // NO_PROXY remains strictly loopback-exempt so localhost:3000/DBs bypass the forward proxy.
+        let mut extra = HashMap::new();
+        extra.insert(
+            targets[0].env_var.clone(),
+            format_local_llm_env_value(49152, &targets[0]),
+        );
+        let env = build_injected_env(
+            &LaunchConfig {
+                program: "python".into(),
+                args: vec![],
+                workdir: PathBuf::from("."),
+                proxy_addr: "127.0.0.1:49999".parse().unwrap(),
+                ca_cert_path: PathBuf::from("root.pem"),
+                env_overrides: HashMap::new(),
+                extra_env: extra,
+            },
+            None,
+        );
+        assert_eq!(env.get("OLLAMA_HOST").unwrap(), "http://127.0.0.1:49152");
+        assert!(env.get("NO_PROXY").unwrap().contains("localhost,127.0.0.1,::1"));
     }
 }

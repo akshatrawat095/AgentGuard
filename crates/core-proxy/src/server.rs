@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -185,7 +186,17 @@ pub struct ProxyServer {
     pub events: broadcast::Sender<ProxyEvent>,
     pub turn_events: broadcast::Sender<TurnEvent>,
     pub approvals: ApprovalRegistry,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    ctx: ProxyContext,
+    local_forwarders: HashMap<String, SocketAddr>,
+    shutdown_txs: Vec<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+struct LocalUpstreamOverride {
+    origin: String,
+    host_header: String,
+    log_host: String,
+    provider: String,
 }
 
 impl ProxyServer {
@@ -238,13 +249,33 @@ impl ProxyServer {
         };
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (bridge_shutdown_tx, mut bridge_shutdown_rx) = oneshot::channel();
+
+        let bridge_events = events.clone();
+        let mut bridge_turn_rx = turn_events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    recv = bridge_turn_rx.recv() => {
+                        match recv {
+                            Ok(ev) => { let _ = bridge_events.send(ProxyEvent::Turn(ev)); }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = &mut bridge_shutdown_rx => break,
+                }
+            }
+        });
+
+        let accept_ctx = ctx.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
-                                let c = ctx.clone();
+                                let c = accept_ctx.clone();
                                 tokio::spawn(async move {
                                     let _ = serve_client_tcp(stream, c).await;
                                 });
@@ -263,12 +294,81 @@ impl ProxyServer {
             events,
             turn_events,
             approvals,
-            shutdown_tx: Some(shutdown_tx),
+            ctx,
+            local_forwarders: HashMap::new(),
+            shutdown_txs: vec![shutdown_tx, bridge_shutdown_tx],
         })
     }
 
+    /// Spawns a dedicated loopback HTTP reverse listener forwarding directly to a local LLM
+    /// runtime (e.g. `http://127.0.0.1:11434`) while routing requests through secret redaction,
+    /// turn tapping, and pre-tool snapshots without altering `NO_PROXY`.
+    pub async fn spawn_local_llm_forwarder(
+        &mut self,
+        upstream_origin: &str,
+        provider_hint: &str,
+    ) -> std::io::Result<SocketAddr> {
+        let key = upstream_origin.trim().trim_end_matches('/').to_string();
+        if let Some(&addr) = self.local_forwarders.get(&key) {
+            return Ok(addr);
+        }
+
+        let uri: hyper::Uri = key.parse().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid local LLM upstream '{key}': {e}"),
+            )
+        })?;
+        let host_header = uri
+            .authority()
+            .map(|a| a.as_str().to_string())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("missing authority in '{key}'"),
+                )
+            })?;
+        let scheme = uri.scheme_str().unwrap_or("http").to_string();
+        let override_cfg = LocalUpstreamOverride {
+            origin: key.clone(),
+            log_host: host_header.to_ascii_lowercase(),
+            host_header,
+            provider: provider_hint.to_string(),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let fwd_ctx = self.ctx.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let c = fwd_ctx.clone();
+                                let up = override_cfg.clone();
+                                let sch = scheme.clone();
+                                tokio::spawn(async move {
+                                    let _ = serve_local_reverse_tcp(stream, c, sch, up).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    _ = &mut shutdown_rx => break,
+                }
+            }
+        });
+
+        self.local_forwarders.insert(key, local_addr);
+        self.shutdown_txs.push(shutdown_tx);
+        Ok(local_addr)
+    }
+
     pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
+        for tx in self.shutdown_txs.drain(..) {
             let _ = tx.send(());
         }
     }
@@ -332,6 +432,30 @@ async fn serve_client_tcp(stream: TcpStream, ctx: ProxyContext) -> Result<(), Bo
     Ok(())
 }
 
+async fn serve_local_reverse_tcp(
+    stream: TcpStream,
+    ctx: ProxyContext,
+    scheme: String,
+    upstream: LocalUpstreamOverride,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let io = TokioIo::new(stream);
+    http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .serve_connection(
+            io,
+            service_fn(move |req| {
+                let c = ctx.clone();
+                let u = upstream.clone();
+                let s = scheme.clone();
+                async move { Ok::<_, Infallible>(forward_http_request(req, c, &s, None, Some(u)).await) }
+            }),
+        )
+        .with_upgrades()
+        .await?;
+    Ok(())
+}
+
 async fn handle_outer_request(
     req: Request<Incoming>,
     ctx: ProxyContext,
@@ -353,7 +477,7 @@ async fn handle_outer_request(
         return Ok(Response::new(empty_body()));
     }
 
-    Ok(forward_http_request(req, ctx, "http", None).await)
+    Ok(forward_http_request(req, ctx, "http", None, None).await)
 }
 
 async fn handle_connect_tunnel(
@@ -403,7 +527,7 @@ async fn handle_connect_tunnel(
             service_fn(move |req| {
                 let c = ctx.clone();
                 let hp = host_port.clone();
-                async move { Ok::<_, Infallible>(forward_http_request(req, c, "https", Some(hp)).await) }
+                async move { Ok::<_, Infallible>(forward_http_request(req, c, "https", Some(hp), None).await) }
             }),
         )
         .with_upgrades()
@@ -417,6 +541,7 @@ async fn forward_http_request(
     ctx: ProxyContext,
     scheme: &str,
     default_host: Option<String>,
+    local_upstream: Option<LocalUpstreamOverride>,
 ) -> Response<DynBody> {
     let method = req.method().as_str().to_string();
     let is_ws = req
@@ -425,23 +550,31 @@ async fn forward_http_request(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
 
-    let host_hdr = req
-        .headers()
-        .get(hyper::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.to_string()))
-        .or(default_host)
-        .unwrap_or_default();
-
     let path_and_query = req
         .uri()
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
 
-    let bare_host = strip_port(&host_hdr).to_ascii_lowercase();
-    let full_url = format!("{scheme}://{host_hdr}{path_and_query}");
+    let (host_hdr, bare_host, full_url) = if let Some(local) = &local_upstream {
+        (
+            local.host_header.clone(),
+            local.log_host.clone(),
+            format!("{}{}", local.origin, path_and_query),
+        )
+    } else {
+        let host_hdr = req
+            .headers()
+            .get(hyper::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .or_else(|| req.uri().authority().map(|a| a.to_string()))
+            .or(default_host)
+            .unwrap_or_default();
+        let bare = strip_port(&host_hdr).to_ascii_lowercase();
+        let full = format!("{scheme}://{host_hdr}{path_and_query}");
+        (host_hdr, bare, full)
+    };
 
     if is_ws {
         return handle_websocket_upgrade(req, ctx, &bare_host, &host_hdr, &path_and_query, scheme).await;
@@ -523,7 +656,8 @@ async fn forward_http_request(
         }
     }
 
-    let verdict = ctx.policy.evaluate(
+    let force_llm = local_upstream.is_some();
+    let verdict = ctx.policy.evaluate_internal(
         &method,
         &host_hdr,
         &path_and_query,
@@ -531,6 +665,7 @@ async fn forward_http_request(
         body_leak.as_deref(),
         body_exceeded_cap,
         body_text,
+        force_llm,
     );
 
     let secret_hits = usize::from(header_leak.is_some()) + usize::from(body_leak.is_some());
@@ -630,12 +765,17 @@ async fn forward_http_request(
         }
     }
 
-    let is_llm = ctx.policy.is_llm_host(&bare_host);
+    let is_llm = force_llm || ctx.policy.is_llm_host(&bare_host);
 
-    // Strip proxy-specific headers and rewrite Accept-Encoding: identity on LLM hosts.
+    // Strip proxy-specific headers and rewrite Host/Accept-Encoding cleanly on reverse/LLM hosts.
     parts.headers.remove(HeaderName::from_static("proxy-connection"));
     parts.headers.remove(HeaderName::from_static("proxy-authenticate"));
     parts.headers.remove(HeaderName::from_static("proxy-authorization"));
+    if let Some(local) = &local_upstream {
+        if let Ok(hv) = HeaderValue::from_str(&local.host_header) {
+            parts.headers.insert(hyper::header::HOST, hv);
+        }
+    }
     if is_llm {
         parts.headers.insert(
             hyper::header::ACCEPT_ENCODING,
@@ -734,10 +874,15 @@ async fn forward_http_request(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // Zero-buffer SSE streaming tap for LLM endpoints.
-    if is_llm && content_type.contains("text/event-stream") {
+    let provider = local_upstream
+        .as_ref()
+        .map(|u| u.provider.as_str())
+        .unwrap_or_else(|| provider_from_host(&bare_host));
+
+    // Zero-buffer SSE or Ollama NDJSON streaming tap for LLM endpoints.
+    let is_ndjson = content_type.contains("ndjson");
+    if is_llm && (content_type.contains("text/event-stream") || is_ndjson) {
         let turn_seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let provider = provider_from_host(&bare_host);
         let turn_id = ctx
             .store
             .start_turn(&ctx.session_id, turn_seq, provider)
@@ -756,20 +901,17 @@ async fn forward_http_request(
             ctx.snapshot.clone(),
             ctx.turn_events.clone(),
         );
-        let proxy_ev_tx = ctx.events.clone();
-        let mut turn_sub = ctx.turn_events.subscribe();
-        tokio::spawn(async move {
-            while let Ok(ev) = turn_sub.recv().await {
-                let _ = proxy_ev_tx.send(ProxyEvent::Turn(ev));
-            }
-        });
 
         tokio::spawn(async move {
             while let Some(frame_res) = resp_body.frame().await {
                 match frame_res {
                     Ok(frame) => {
                         if let Some(data) = frame.data_ref() {
-                            let ready = tap.feed(data);
+                            let ready = if is_ndjson {
+                                tap.feed_ndjson(data)
+                            } else {
+                                tap.feed(data)
+                            };
                             if !ready.is_empty() {
                                 if chunk_tx.send(Ok(Frame::data(Bytes::from(ready)))).await.is_err() {
                                     break;
@@ -800,7 +942,6 @@ async fn forward_http_request(
     // Non-streaming JSON LLM response tap or Streamable HTTP MCP tools/list inspection.
     if is_llm && content_type.contains("application/json") {
         let turn_seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let provider = provider_from_host(&bare_host);
         let turn_id = ctx
             .store
             .start_turn(&ctx.session_id, turn_seq, provider)
@@ -1056,5 +1197,152 @@ fn truncate_preview(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_vault::{IsolationMode, Vault};
+    use std::sync::atomic::AtomicBool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn local_llm_reverse_proxy_redacts_secrets_and_taps_sse_and_ndjson() {
+        let root = std::env::temp_dir().join(format!("ag-localllm-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join(".env"), "STRIPE_KEY=sk_live_supersecret_987654\n").unwrap();
+        std::fs::write(ws.join("src/index.ts"), "export const ok = true;\n").unwrap();
+
+        let saw_raw = Arc::new(AtomicBool::new(false));
+        let saw_phantom = Arc::new(AtomicBool::new(false));
+        let saw_raw_c = saw_raw.clone();
+        let saw_phantom_c = saw_phantom.clone();
+
+        // Mock local LLM runtime (SSE on /v1/chat/completions, NDJSON on /api/chat).
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = mock_listener.accept().await {
+                let raw_c = saw_raw_c.clone();
+                let ph_c = saw_phantom_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else { return; };
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.contains("sk_live_supersecret_987654") {
+                        raw_c.store(true, Ordering::SeqCst);
+                    }
+                    if req.contains("sk_live_PHANTOM_") {
+                        ph_c.store(true, Ordering::SeqCst);
+                    }
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("/api/chat") {
+                        let ndjson = concat!(
+                            "{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},\"done\":false}\n",
+                            "{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"write_file\",\"arguments\":{\"path\":\"src/index.ts\"}}}]},\"done\":true}\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            ndjson.len(),
+                            ndjson
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"src/index.ts\\\"}\"}}]}}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("ollama", &ws).unwrap();
+        let vault = Arc::new(
+            Vault::from_workspace(&sid, &ws, IsolationMode::SafeEnvOnly, false).unwrap(),
+        );
+        let snap = Arc::new(SnapshotEngine::open(ws.clone(), sid.clone(), store.clone()).unwrap());
+        let ca = Arc::new(CaAuthority::load_or_create_in(&root.join("ca")).unwrap());
+
+        let mut proxy = ProxyServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            sid.clone(),
+            store.clone(),
+            vault,
+            Some(snap),
+            ca,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let origin = format!("http://{mock_addr}");
+        let fwd_addr = proxy.spawn_local_llm_forwarder(&origin, "ollama").await.unwrap();
+        assert_eq!(proxy.spawn_local_llm_forwarder(&origin, "ollama").await.unwrap(), fwd_addr);
+
+        let mut rx = proxy.events.subscribe();
+
+        // 1. OpenAI SSE request directly against the loopback reverse listener (no HTTP_PROXY needed).
+        let mut s1 = TcpStream::connect(fwd_addr).await.unwrap();
+        let body1 = r#"{"prompt":"key=sk_live_supersecret_987654"}"#;
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {fwd_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body1.len(),
+            body1
+        );
+        s1.write_all(req1.as_bytes()).await.unwrap();
+        let mut resp1 = Vec::new();
+        s1.read_to_end(&mut resp1).await.unwrap();
+        let resp1_txt = String::from_utf8_lossy(&resp1);
+        assert!(resp1_txt.contains("200 OK"), "unexpected sse resp: {resp1_txt}");
+        assert!(resp1_txt.contains("data: [DONE]"));
+
+        // 2. Native Ollama /api/chat NDJSON stream.
+        let mut s2 = TcpStream::connect(fwd_addr).await.unwrap();
+        let body2 = r#"{"model":"qwen2.5","messages":[{"role":"user","content":"sk_live_supersecret_987654"}]}"#;
+        let req2 = format!(
+            "POST /api/chat HTTP/1.1\r\nHost: {fwd_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body2.len(),
+            body2
+        );
+        s2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        let resp2_txt = String::from_utf8_lossy(&resp2);
+        assert!(resp2_txt.contains("200 OK"), "unexpected ndjson resp: {resp2_txt}");
+        assert!(resp2_txt.contains("\"done\":true"));
+
+        assert!(!saw_raw.load(Ordering::SeqCst), "raw secret leaked to local LLM");
+        assert!(saw_phantom.load(Ordering::SeqCst), "phantom redaction missing");
+
+        let mut snap_events = 0usize;
+        for _ in 0..20 {
+            if let Ok(Ok(ProxyEvent::Turn(TurnEvent::PreToolSnapshot { .. }))) =
+                tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv()).await
+            {
+                snap_events += 1;
+                if snap_events == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(snap_events, 2, "expected PreToolSnapshot for both SSE and NDJSON turns");
+
+        let timeline = store.get_session_timeline(&sid).unwrap().unwrap();
+        assert_eq!(timeline.turns.len(), 2);
+        assert_eq!(timeline.turns[0].provider, "ollama");
+        assert_eq!(timeline.http_calls.len(), 2);
+
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

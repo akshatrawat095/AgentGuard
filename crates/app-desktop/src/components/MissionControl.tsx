@@ -482,11 +482,10 @@ export function MissionControl() {
                       {sessionHttpCalls.length === 0 ? (
                         <p className="px-5 py-4 text-xs text-[#6D5448] leading-relaxed">
                           No outbound HTTP requests went through the firewall in this session.
-                          Localhost targets bypass the proxy by default unless listed in{" "}
-                          <code className="mono text-[#38261E] font-medium">
-                            AGENTGUARD_EXTRA_LLM_HOSTS
-                          </code>
-                          .
+                          Loopback apps keep{" "}
+                          <code className="mono text-[#38261E] font-medium">NO_PROXY</code>{" "}
+                          untouched, while local LLMs (Ollama, LM Studio, vLLM) are auto-proxied
+                          via their loopback base URLs.
                         </p>
                       ) : (
                         <div>

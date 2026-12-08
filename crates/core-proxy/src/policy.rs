@@ -89,13 +89,37 @@ impl PolicyEngine {
         body_exceeded_cap: bool,
         body_text: Option<&str>,
     ) -> PolicyVerdict {
+        self.evaluate_internal(
+            method,
+            host,
+            path,
+            url_or_headers_leak,
+            body_leak,
+            body_exceeded_cap,
+            body_text,
+            false,
+        )
+    }
+
+    pub fn evaluate_internal(
+        &self,
+        method: &str,
+        host: &str,
+        path: &str,
+        url_or_headers_leak: Option<&str>,
+        body_leak: Option<&str>,
+        body_exceeded_cap: bool,
+        body_text: Option<&str>,
+        force_llm: bool,
+    ) -> PolicyVerdict {
         let bare_host = strip_port(host).to_ascii_lowercase();
         let method_upper = method.to_ascii_uppercase();
         let is_read = matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS");
+        let is_llm = force_llm || self.is_llm_host(&bare_host);
 
         // 1. Learned per-host rules take immediate precedence (except raw secret leaks to untrusted hosts).
         if let Some(leak_key) = url_or_headers_leak.or(body_leak) {
-            if !self.is_llm_host(&bare_host) {
+            if !is_llm {
                 return PolicyVerdict::HardBlock {
                     status: 403,
                     reason: format!(
@@ -128,7 +152,7 @@ impl PolicyEngine {
         }
 
         // 2. Auto-Pass Tier: LLM providers, package registries, GitHub/GitLab GET/HEAD, loopback (except DELETE).
-        if self.is_llm_host(&bare_host) || (is_loopback(&bare_host) && method_upper != "DELETE") {
+        if is_llm || (is_loopback(&bare_host) && method_upper != "DELETE") {
             return PolicyVerdict::AutoPass;
         }
         if is_read

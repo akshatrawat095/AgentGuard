@@ -64,6 +64,7 @@ export function formatProviderName(provider: string): string {
   if (lower === "anthropic") return "Anthropic";
   if (lower === "openai") return "OpenAI";
   if (lower === "gemini") return "Gemini";
+  if (lower === "ollama") return "Ollama";
   if (lower === "custom") return "Local / Custom";
   return provider;
 }

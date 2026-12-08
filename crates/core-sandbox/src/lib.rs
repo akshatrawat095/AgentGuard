@@ -22,6 +22,7 @@ pub struct SandboxPolicy {
     pub workspace: PathBuf,
     pub temp_dir: PathBuf,
     pub proxy_addr: SocketAddr,
+    pub extra_allowed_ports: Vec<u16>,
     pub allow_sensitive_home_reads: bool,
 }
 
@@ -31,8 +32,14 @@ impl SandboxPolicy {
             workspace,
             temp_dir: std::env::temp_dir(),
             proxy_addr,
+            extra_allowed_ports: Vec::new(),
             allow_sensitive_home_reads: false,
         }
+    }
+
+    pub fn with_extra_allowed_ports(mut self, ports: Vec<u16>) -> Self {
+        self.extra_allowed_ports = ports;
+        self
     }
 
     pub fn denied_home_subpaths(&self) -> Vec<PathBuf> {
@@ -493,6 +500,14 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
     for p in policy.denied_home_subpaths() {
         denies.push_str(&format!("  (subpath \"{}\")\n", p.to_string_lossy()));
     }
+    let mut net_allows = format!(
+        "  (remote ip \"127.0.0.1:{proxy_port}\")\n  (remote ip \"localhost:{proxy_port}\")\n"
+    );
+    for port in &policy.extra_allowed_ports {
+        net_allows.push_str(&format!(
+            "  (remote ip \"127.0.0.1:{port}\")\n  (remote ip \"localhost:{port}\")\n"
+        ));
+    }
     format!(
         "(version 1)\n\
          (allow default)\n\
@@ -503,8 +518,7 @@ pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
            (subpath \"{tmp}\"))\n\
          (deny network-outbound)\n\
          (allow network-outbound\n\
-           (remote ip \"127.0.0.1:{proxy_port}\")\n\
-           (remote ip \"localhost:{proxy_port}\"))\n"
+         {net_allows})\n"
     )
 }
 
@@ -532,6 +546,7 @@ impl SandboxBackend for LandlockSandbox {
         let ws = policy.workspace.clone();
         let tmp = policy.temp_dir.clone();
         let proxy_port = policy.proxy_addr.port();
+        let extra_ports = policy.extra_allowed_ports.clone();
 
         let mut cmd = std::process::Command::new(program);
         cmd.args(args).current_dir(&policy.workspace);
@@ -539,7 +554,7 @@ impl SandboxBackend for LandlockSandbox {
         cmd.envs(env);
         unsafe {
             cmd.pre_exec(move || {
-                apply_landlock(&ws, &tmp, proxy_port);
+                apply_landlock(&ws, &tmp, proxy_port, &extra_ports);
                 Ok(())
             });
         }
@@ -556,7 +571,7 @@ impl SandboxBackend for LandlockSandbox {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_landlock(workspace: &Path, temp_dir: &Path, proxy_port: u16) {
+fn apply_landlock(workspace: &Path, temp_dir: &Path, proxy_port: u16, extra_ports: &[u16]) {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -662,17 +677,19 @@ fn apply_landlock(workspace: &Path, temp_dir: &Path, proxy_port: u16) {
         add_path(temp_dir, handled_fs);
 
         if abi >= 4 {
-            let net_rule = NetPortAttr {
-                allowed_access: ACCESS_NET_CONNECT_TCP,
-                port: proxy_port as u64,
-            };
-            let _ = libc::syscall(
-                libc::SYS_landlock_add_rule,
-                ruleset_fd,
-                LANDLOCK_RULE_NET_PORT,
-                &net_rule as *const _,
-                0u32,
-            );
+            for port in std::iter::once(proxy_port).chain(extra_ports.iter().copied()) {
+                let net_rule = NetPortAttr {
+                    allowed_access: ACCESS_NET_CONNECT_TCP,
+                    port: port as u64,
+                };
+                let _ = libc::syscall(
+                    libc::SYS_landlock_add_rule,
+                    ruleset_fd,
+                    LANDLOCK_RULE_NET_PORT,
+                    &net_rule as *const _,
+                    0u32,
+                );
+            }
         }
 
         let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
