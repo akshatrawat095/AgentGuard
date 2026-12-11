@@ -241,7 +241,7 @@ export function MissionControl() {
         <main className="flex-1 min-w-0 flex flex-col bg-[#F3ECE1]">
           {!timeline ? (
             <div className="flex-1 flex items-center justify-center p-10 text-sm text-[#6D5448]">
-              Select a session from the Cocoa rail to inspect turns, HTTP traffic, and snapshots.
+              Select a session from the sidebar to inspect turns, HTTP traffic, and snapshots.
             </div>
           ) : (
             <>

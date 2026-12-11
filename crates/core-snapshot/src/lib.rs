@@ -455,17 +455,19 @@ pub fn rollback_to_checkpoint(
     let mut deleted = 0usize;
     let mut restored = 0usize;
 
-    // 1. Delete files created after the target checkpoint.
+    // 1. Delete files created after the target checkpoint (skip symlinks escaping workspace).
     for abs in live_paths {
         if is_sqlite_sidecar(&abs) {
             continue;
         }
         let rel = rel_string(&workspace, &abs);
         if !target_manifest.files.contains_key(&rel) {
-            if std::fs::remove_file(&abs).is_ok() {
-                deleted += 1;
-                if is_sqlite_db(&abs) {
-                    remove_sqlite_sidecars(&abs);
+            if ensure_safe_workspace_target(&workspace, &abs).is_ok() {
+                if std::fs::remove_file(&abs).is_ok() {
+                    deleted += 1;
+                    if is_sqlite_db(&abs) {
+                        remove_sqlite_sidecars(&abs);
+                    }
                 }
             }
         }
@@ -474,6 +476,7 @@ pub fn rollback_to_checkpoint(
     // 2. Restore missing or modified files from the content-addressed blob store.
     for (rel, meta) in &target_manifest.files {
         let abs = workspace.join(rel);
+        ensure_safe_workspace_target(&workspace, &abs)?;
         let unchanged = if abs.exists() && !meta.is_sqlite {
             current_file_matches(&abs, meta)
         } else {
@@ -490,7 +493,7 @@ pub fn rollback_to_checkpoint(
         if meta.is_sqlite {
             remove_sqlite_sidecars(&abs);
         }
-        write_restored_file(&abs, &bytes, meta.readonly)?;
+        write_restored_file(&workspace, &abs, &bytes, meta.readonly)?;
         restored += 1;
     }
 
@@ -789,9 +792,41 @@ fn read_blob(blobs_dir: &Path, hash: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn write_restored_file(abs: &Path, data: &[u8], readonly: bool) -> Result<()> {
+fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<()> {
+    let rel = abs.strip_prefix(workspace).map_err(|_| {
+        SnapshotError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing path outside workspace root: {}", abs.display()),
+        ))
+    })?;
+    let mut cur = workspace.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => cur.push(part),
+            std::path::Component::CurDir => continue,
+            _ => {
+                return Err(SnapshotError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing unsafe relative path component: {}", abs.display()),
+                )));
+            }
+        }
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return Err(SnapshotError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink in rollback path: {}", cur.display()),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_restored_file(workspace: &Path, abs: &Path, data: &[u8], readonly: bool) -> Result<()> {
+    ensure_safe_workspace_target(workspace, abs)?;
     if abs.exists() {
-        if let Ok(mut perms) = std::fs::metadata(abs).map(|m| m.permissions()) {
+        if let Ok(mut perms) = std::fs::symlink_metadata(abs).map(|m| m.permissions()) {
             if perms.readonly() {
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(abs, perms);
@@ -913,5 +948,12 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_workspace_target_blocks_parent_traversal() {
+        let ws = PathBuf::from(if cfg!(windows) { r"C:\work\repo" } else { "/work/repo" });
+        assert!(ensure_safe_workspace_target(&ws, &ws.join("src/main.rs")).is_ok());
+        assert!(ensure_safe_workspace_target(&ws, &ws.join("../escape.txt")).is_err());
     }
 }

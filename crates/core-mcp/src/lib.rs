@@ -54,11 +54,10 @@ impl SchemaTracker {
             let Some(name) = tool.get("name").and_then(|n| n.as_str()) else {
                 continue;
             };
-            let canonical = serde_json::to_string(&json!({
+            let canonical = canonicalize_json(&json!({
                 "description": tool.get("description"),
                 "inputSchema": tool.get("inputSchema"),
-            }))
-            .unwrap_or_default();
+            }));
             let digest = blake3::hash(canonical.as_bytes()).to_hex().to_string();
 
             if let Some(prev) = server_map.get(name) {
@@ -88,6 +87,46 @@ impl SchemaTracker {
             .expect("drifted tracker poisoned")
             .get(server)
             .is_some_and(|list| list.iter().any(|t| t == tool))
+    }
+}
+
+fn canonicalize_json(val: &Value) -> String {
+    let mut out = String::new();
+    write_canonical_json(val, &mut out);
+    out
+}
+
+fn write_canonical_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Object(map) => {
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                if let Some(v) = map.get(*k) {
+                    write_canonical_json(v, out);
+                }
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        _ => {
+            out.push_str(&serde_json::to_string(val).unwrap_or_else(|_| "null".into()));
+        }
     }
 }
 
@@ -449,6 +488,13 @@ mod tests {
             evaluate_tool_call(&tracker, "pg", "query_db", &json!({"sql": "SELECT 1"})),
             McpDecision::Block(_)
         ));
+    }
+
+    #[test]
+    fn canonical_json_ignores_object_key_reordering() {
+        let a = json!({"inputSchema": {"b": 2, "a": 1}, "description": "query"});
+        let b = json!({"description": "query", "inputSchema": {"a": 1, "b": 2}});
+        assert_eq!(canonicalize_json(&a), canonicalize_json(&b));
     }
 
     #[test]

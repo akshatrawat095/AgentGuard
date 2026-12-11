@@ -20,7 +20,9 @@
     <a href="#self-test">15s Live Self-Test</a> &nbsp;·&nbsp;
     <a href="#architecture">How It Works</a> &nbsp;·&nbsp;
     <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
-    <a href="#limitations">Limitations</a>
+    <a href="#limitations">Limitations</a> &nbsp;·&nbsp;
+    <a href="#uninstall">Uninstall</a> &nbsp;·&nbsp;
+    <a href="THREAT_MODEL.md">Threat Model</a>
   </p>
 </div>
 
@@ -238,6 +240,23 @@ cargo build --release --workspace
 - **Pinned-TLS trade-off:** Certificate-pinned binaries stay protected against blocked or unapproved domains at `CONNECT` time (`TlsPinnedL4Fallback`), but HTTP verbs and bodies inside L4 passthrough tunnels are opaque.
 - **GUI IDE edits vs wrapped CLI runs:** `agentguard run` supervises CLI processes directly. Standalone saves inside GUI editors (Cursor, VS Code, Antigravity IDE) rely on `agentguard mcp wrap` and `agentguard hook install`.
 - **Unsigned preview binaries:** `v0.1` release builds are unsigned (`SHA256SUMS.txt` and GitHub build provenance attestations included: `gh attestation verify <archive> --owner akshatrawat095`).
+
+See [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) for exact `v0.1.0` guarantees and security reporting.
+
+<h2 id="uninstall">Uninstall</h2>
+
+AgentGuard runs strictly in userspace (`~/.agentguard`) without system services or kernel drivers. Full clean exit takes 4 commands:
+
+1. Unwrap any modified stdio MCP configs:
+   ```sh
+   agentguard mcp unwrap
+   ```
+2. Remove workspace `PreToolUse` hooks if you installed them (`.claude/settings.local.json` and/or `.agents/hooks.json`).
+3. *(Optional, only if you explicitly ran `trust-ca`)* Remove the local CA from your OS trust store:
+   ```sh
+   agentguard untrust-ca
+   ```
+4. Delete `~/.agentguard` and the installed binaries (`~/.local/bin/agentguard*` on macOS/Linux, or `%LOCALAPPDATA%\AgentGuard` on Windows).
 
 ## License
 

@@ -1,6 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApprovalAction, PendingPrompt, useGuardStore } from "../store";
 import { SplitMonogramMark } from "./SplitMonogramMark";
+
+const HUD_KEY_GRACE_MS = 400;
 
 export function ToastHud() {
   const pending = useGuardStore((s) => s.pending);
@@ -9,6 +11,7 @@ export function ToastHud() {
   const active: PendingPrompt | undefined = pending[0];
 
   const [nowMs, setNowMs] = useState(Date.now());
+  const readyAtMsRef = useRef(0);
 
   useEffect(() => {
     const timer = setInterval(() => setNowMs(Date.now()), 250);
@@ -17,7 +20,11 @@ export function ToastHud() {
 
   useEffect(() => {
     if (!active) return;
+    readyAtMsRef.current = Date.now() + HUD_KEY_GRACE_MS;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (Date.now() < readyAtMsRef.current) {
+        return;
+      }
       if (active.client_timed_out) {
         if (e.key === "1") {
           void preApproveRetry(active);
