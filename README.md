@@ -26,21 +26,12 @@
   </p>
 </div>
 
-<table>
-  <tr>
-    <td width="38%" valign="top">
-      <img src="docs/toast-hud.png" alt="Toast HUD pausing DELETE https://httpbin.org/delete" width="100%" />
-      <p><sub><strong>Pause Toast HUD:</strong> Always-on-top Tauri overlay freezes outbound mutations mid-flight until you choose Allow, Read-Only, Block <code>403</code>, or Kill.</sub></p>
-    </td>
-    <td width="62%" valign="top">
-      <img src="docs/mission-control.png" alt="Mission Control timeline showing Allowed, Blocked Policy, Secret Caught, Blocked 403, and app.sqlite + src/billing.ts next to Rewind" width="100%" />
-      <p><sub><strong>Firewall Console:</strong> Timeline per session showing LLM turns, HTTP verdicts, caught secret patterns, security alerts, and file/SQLite diffs next to <code>Rewind</code>.</sub></p>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/demo.gif" alt="Live Windows Terminal and Tauri capture: GET allowed, .env exfiltration blocked 403, DELETE paused by Toast HUD, and agentguard rewind 1 restoring files and SQLite rows" width="880" />
+</p>
 
 <p align="center">
-  <sub>Real captures from <a href="#self-test"><code>examples/demo</code></a> — run the self-test against live <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
+  <sub>Live desktop capture from <a href="#self-test"><code>examples/demo</code></a> running the <code>v0.1.0</code> release binary — test every guard against <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
 </p>
 
 ---
@@ -109,6 +100,21 @@ agentguard checkpoints
 agentguard rollback 1               # or: agentguard rewind 1
 agentguard ui
 ```
+
+## Desktop HUD & Flight Recorder Console
+
+<table>
+  <tr>
+    <td width="38%" valign="top">
+      <img src="docs/toast-hud.png" alt="Toast HUD pausing DELETE https://httpbin.org/delete" width="100%" />
+      <p><sub><strong>Pause Toast HUD:</strong> Always-on-top Tauri overlay freezes outbound mutations mid-flight until you choose Allow, Read-Only, Block <code>403</code>, or Kill.</sub></p>
+    </td>
+    <td width="62%" valign="top">
+      <img src="docs/mission-control.png" alt="Mission Control timeline showing Allowed, Blocked Policy, Secret Caught, Blocked 403, and app.sqlite + src/billing.ts next to Rewind" width="100%" />
+      <p><sub><strong>Firewall Console:</strong> Timeline per session showing LLM turns, HTTP verdicts, caught secret patterns, security alerts, and file/SQLite diffs next to <code>Rewind</code>.</sub></p>
+    </td>
+  </tr>
+</table>
 
 <h2 id="self-test">15-Second Live Self-Test</h2>
 
