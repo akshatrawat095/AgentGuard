@@ -489,7 +489,7 @@ export function MissionControl() {
                         </p>
                       ) : (
                         <div>
-                          <div className="grid grid-cols-[58px_76px_196px_1fr_76px] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
+                          <div className="grid grid-cols-[44px_60px_142px_minmax(0,1fr)_64px] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
                             <span>Status</span>
                             <span>Method</span>
                             <span>Verdict</span>
@@ -526,7 +526,7 @@ export function MissionControl() {
                         </p>
                       ) : (
                         <div>
-                          <div className="grid grid-cols-[58px_158px_84px_1fr_auto] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
+                          <div className="grid grid-cols-[48px_132px_68px_minmax(0,1fr)_auto] gap-3 px-5 py-2.5 bg-[#EAE0D1] border-b border-[#D4C5B2] text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[#4D352A]">
                             <span>ID</span>
                             <span>Stage</span>
                             <span>Time</span>
@@ -545,7 +545,7 @@ export function MissionControl() {
                               return (
                                 <div
                                   key={cp.id}
-                                  className="grid grid-cols-[58px_158px_84px_1fr_auto] gap-3 px-5 py-3 items-center text-xs hover:bg-[#F3ECE1]/65 transition-colors"
+                                  className="grid grid-cols-[48px_132px_68px_minmax(0,1fr)_auto] gap-3 px-5 py-3 items-center text-xs hover:bg-[#F3ECE1]/65 transition-colors"
                                 >
                                   <span className="mono font-semibold text-[#38261E]">
                                     #{cp.id}
@@ -820,7 +820,7 @@ function HttpRow({
     <div className="text-xs hover:bg-[#F3ECE1]/65 transition-colors">
       <button
         onClick={onToggle}
-        className="w-full grid grid-cols-[58px_76px_196px_1fr_76px] gap-3 px-5 py-3 items-center text-left cursor-pointer"
+        className="w-full grid grid-cols-[44px_60px_142px_minmax(0,1fr)_64px] gap-3 px-5 py-3 items-center text-left cursor-pointer"
       >
         <span
           className={`mono font-semibold ${
@@ -846,18 +846,18 @@ function HttpRow({
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="mono text-[#261913] truncate">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0 overflow-hidden">
+          <span className="mono text-[#261913] truncate max-w-full">
             <span className="font-semibold">{call.host}</span>
             <span className="text-[#6D5448]">{call.path}</span>
           </span>
           {call.secret_hits > 0 && (
-            <span className="mono text-[10.5px] font-semibold px-1.5 py-0.5 bg-[#F8E3E5] border border-[#DC9FA5] text-[#8D1B25] shrink-0">
+            <span className="mono text-[10.5px] font-semibold px-1.5 py-0.5 bg-[#F8E3E5] border border-[#DC9FA5] text-[#8D1B25] shrink-0 whitespace-nowrap">
               {plural(call.secret_hits, "Secret")} Caught
             </span>
           )}
           {call.body_preview && (
-            <span className="text-[11px] font-medium text-[#1F6A71] underline underline-offset-2 shrink-0">
+            <span className="text-[11px] font-medium text-[#1F6A71] underline underline-offset-2 shrink-0 whitespace-nowrap">
               {expanded ? "Hide" : "Payload"}
             </span>
           )}
