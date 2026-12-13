@@ -493,29 +493,37 @@ impl SandboxBackend for SeatbeltSandbox {
 
 #[cfg(target_os = "macos")]
 pub fn build_seatbelt_profile(policy: &SandboxPolicy) -> String {
-    let ws = policy.workspace.to_string_lossy();
-    let tmp = policy.temp_dir.to_string_lossy();
+    let ws = std::fs::canonicalize(&policy.workspace)
+        .unwrap_or_else(|_| policy.workspace.clone());
+    let tmp = std::fs::canonicalize(&policy.temp_dir)
+        .unwrap_or_else(|_| policy.temp_dir.clone());
+    let ws_str = ws.to_string_lossy();
+    let tmp_str = tmp.to_string_lossy();
     let proxy_port = policy.proxy_addr.port();
     let mut denies = String::new();
     for p in policy.denied_home_subpaths() {
-        denies.push_str(&format!("  (subpath \"{}\")\n", p.to_string_lossy()));
+        let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+        denies.push_str(&format!("  (subpath \"{}\")\n", resolved.to_string_lossy()));
     }
-    let mut net_allows = format!(
-        "  (remote ip \"127.0.0.1:{proxy_port}\")\n  (remote ip \"localhost:{proxy_port}\")\n"
-    );
+    let fs_rules = if denies.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "(deny file-read* file-write*\n\
+             {denies})\n\
+             (allow file-read* file-write*\n\
+               (subpath \"{ws_str}\")\n\
+               (subpath \"{tmp_str}\"))\n"
+        )
+    };
+    let mut net_allows = format!("  (remote ip \"localhost:{proxy_port}\")\n");
     for port in &policy.extra_allowed_ports {
-        net_allows.push_str(&format!(
-            "  (remote ip \"127.0.0.1:{port}\")\n  (remote ip \"localhost:{port}\")\n"
-        ));
+        net_allows.push_str(&format!("  (remote ip \"localhost:{port}\")\n"));
     }
     format!(
         "(version 1)\n\
          (allow default)\n\
-         (deny file-read* file-write*\n\
-         {denies})\n\
-         (allow file-read* file-write*\n\
-           (subpath \"{ws}\")\n\
-           (subpath \"{tmp}\"))\n\
+         {fs_rules}\
          (deny network-outbound)\n\
          (allow network-outbound\n\
          {net_allows})\n"
