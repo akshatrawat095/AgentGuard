@@ -98,6 +98,12 @@ impl PolicyEngine {
     /// raw bytes for pinned-TLS clients.
     pub fn evaluate_connect(&self, host: &str, port: u16, session_pinned: bool) -> PolicyVerdict {
         let bare_host = strip_port(host).to_ascii_lowercase();
+        if is_ssrf_metadata_host(&bare_host) {
+            return PolicyVerdict::HardBlock {
+                status: 403,
+                reason: format!("Blocked SSRF cloud metadata target {bare_host}."),
+            };
+        }
         let is_pinned = session_pinned || self.is_pinned_passthrough(&bare_host);
 
         if let Ok(Some(rule)) = self.store.lookup_host_rule(&bare_host, "*") {
@@ -166,6 +172,14 @@ impl PolicyEngine {
         let method_upper = method.to_ascii_uppercase();
         let is_read = matches!(method_upper.as_str(), "GET" | "HEAD" | "OPTIONS");
         let is_llm = force_llm || self.is_llm_host(&bare_host);
+
+        // 0. Always block cloud metadata / link-local SSRF endpoints.
+        if is_ssrf_metadata_host(&bare_host) {
+            return PolicyVerdict::HardBlock {
+                status: 403,
+                reason: format!("Blocked SSRF cloud metadata target {bare_host}."),
+            };
+        }
 
         // 1. Learned per-host rules take immediate precedence (except raw secret leaks to untrusted hosts).
         if let Some(leak_key) = url_or_headers_leak.or(body_leak) {
@@ -280,10 +294,24 @@ pub fn mock_403_body(method: &str, url: &str, reason: &str) -> Vec<u8> {
 
 pub fn strip_port(host: &str) -> &str {
     if host.starts_with('[') {
-        host
-    } else {
+        host.split(']').next().map(|s| s.trim_start_matches('[')).unwrap_or(host)
+    } else if host.matches(':').count() == 1 {
         host.split(':').next().unwrap_or(host)
+    } else {
+        host
     }
+}
+
+pub fn is_ssrf_metadata_host(host: &str) -> bool {
+    let h = strip_port(host).trim_matches(['[', ']']).to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "169.254.169.254"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "100.100.100.200"
+            | "fd00:ec2::254"
+    ) || h.starts_with("169.254.")
 }
 
 fn is_loopback(host: &str) -> bool {

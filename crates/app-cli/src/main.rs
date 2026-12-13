@@ -358,22 +358,15 @@ async fn cmd_run(
         .map(|s| s.endpoint.clone())
         .unwrap_or_else(default_ipc_endpoint);
 
-    let mut ui_toast_child = if !no_ui {
-        find_ui_binary().and_then(|ui_bin| {
-            spawn_ui_process(
-                &ui_bin,
-                &["--mode=toast".into(), "--endpoint".into(), ipc_ep.clone()],
-                &ui_auth_token,
-            )
-            .ok()
-        })
-    } else {
-        None
-    };
+    let ui_toast_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     let mut proxy_events = proxy.events.subscribe();
     let approvals = proxy.approvals.clone();
     let ev_session = session_id.clone();
+    let ui_child_for_ev = ui_toast_child.clone();
+    let ui_ep = ipc_ep.clone();
+    let ui_tok = ui_auth_token.clone();
     let ev_task = tokio::spawn(async move {
         while let Ok(ev) = proxy_events.recv().await {
             match ev {
@@ -388,6 +381,26 @@ async fn cmd_run(
                         secret_hits: info.secret_hits,
                         client_timed_out: info.client_timed_out,
                     }));
+                    // Lazy-spawn the Tauri Toast HUD only on the first outbound approval pause (zero WebView at idle).
+                    if !no_ui {
+                        if let Ok(mut guard) = ui_child_for_ev.lock() {
+                            let need_spawn = match guard.as_mut() {
+                                None => true,
+                                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
+                            };
+                            if need_spawn {
+                                if let Some(ui_bin) = find_ui_binary() {
+                                    if let Ok(spawned) = spawn_ui_process(
+                                        &ui_bin,
+                                        &["--mode=toast".into(), "--endpoint".into(), ui_ep.clone()],
+                                        &ui_tok,
+                                    ) {
+                                        *guard = Some(spawned);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let pal = AnsiPalette::stderr();
                     eprintln!(
                         "\n{} PAUSED {} https://{}{} ({})",
@@ -526,9 +539,11 @@ async fn cmd_run(
 
     let mut ipc_srv = ipc_srv;
     ev_task.abort();
-    if let Some(mut ui) = ui_toast_child.take() {
-        let _ = ui.kill();
-        let _ = ui.wait();
+    if let Ok(mut guard) = ui_toast_child.lock() {
+        if let Some(mut ui) = guard.take() {
+            let _ = ui.kill();
+            let _ = ui.wait();
+        }
     }
     if let Some(mut srv) = ipc_srv.take() {
         srv.shutdown();

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use core_mcp::{McpDecision, SchemaTracker, evaluate_tool_call};
@@ -21,6 +24,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::RootCertStore;
 use serde::{Deserialize, Serialize};
@@ -175,7 +179,7 @@ pub struct ProxyContext {
     pub events: broadcast::Sender<ProxyEvent>,
     pub turn_events: broadcast::Sender<TurnEvent>,
     pub turn_counter: Arc<AtomicI64>,
-    pub client: Client<hyper_rustls::HttpsConnector<HttpConnector>, DynBody>,
+    pub(crate) client: Client<hyper_rustls::HttpsConnector<HttpConnector<PinnedSsrfResolver>>, DynBody>,
     pub upstream_tls: Arc<rustls::ClientConfig>,
     pub auto_prompt_timeout_ms: Option<u64>,
     pub kill_trigger: Option<Arc<dyn Fn(&str) + Send + Sync>>,
@@ -214,12 +218,14 @@ impl ProxyServer {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let upstream_tls = build_upstream_tls_config();
+        let mut http = HttpConnector::new_with_resolver(PinnedSsrfResolver::new(store.clone()));
+        http.enforce_http(false);
         let https = HttpsConnectorBuilder::new()
             .with_tls_config((*upstream_tls).clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
-            .build();
+            .wrap_connector(http);
         let client = Client::builder(TokioExecutor::new()).build(https);
 
         let (events, _) = broadcast::channel(256);
@@ -533,7 +539,30 @@ async fn handle_outer_request(
         }
 
         if is_pinned {
-            let upstream = match TcpStream::connect((host.as_str(), port)).await {
+            let pinned_addr = match resolve_and_pin_socket_addr(&host, port, &ctx.store).await {
+                Ok(addr) => addr,
+                Err(reason) => {
+                    let _ = ctx.store.log_http_call(&HttpCallRecord {
+                        session_id: ctx.session_id.clone(),
+                        turn_id: None,
+                        method: "CONNECT".into(),
+                        host: bare_host.clone(),
+                        path: format!(":{port}"),
+                        status: Some(403),
+                        decision: "hard_block".into(),
+                        secret_hits: 0,
+                        body_preview: None,
+                    });
+                    let _ = ctx.store.log_security_event(
+                        Some(&ctx.session_id),
+                        "ssrf_blocked",
+                        "high",
+                        &reason,
+                    );
+                    return Ok(json_403_response("CONNECT", &authority, &reason));
+                }
+            };
+            let upstream = match TcpStream::connect(pinned_addr).await {
                 Ok(s) => s,
                 Err(e) => {
                     return Ok(bad_gateway(&format!(
@@ -935,7 +964,30 @@ async fn forward_http_request(
     let out_req = Request::from_parts(parts, full_body(final_body));
     let upstream_resp = match ctx.client.request(out_req).await {
         Ok(r) => r,
-        Err(e) => return bad_gateway(&format!("upstream error for {full_url}: {e}")),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("SSRF guard:") {
+                let _ = ctx.store.log_http_call(&HttpCallRecord {
+                    session_id: ctx.session_id.clone(),
+                    turn_id: None,
+                    method: method.clone(),
+                    host: bare_host.clone(),
+                    path: path_and_query.clone(),
+                    status: Some(403),
+                    decision: "hard_block".into(),
+                    secret_hits,
+                    body_preview: None,
+                });
+                let _ = ctx.store.log_security_event(
+                    Some(&ctx.session_id),
+                    "ssrf_blocked",
+                    "high",
+                    &msg,
+                );
+                return json_403_response(&method, &full_url, &msg);
+            }
+            return bad_gateway(&format!("upstream error for {full_url}: {e}"));
+        }
     };
 
     let status = upstream_resp.status();
@@ -1101,7 +1153,20 @@ async fn handle_websocket_upgrade(
     let ws_url = format!("{ws_scheme}://{host_hdr}{path}");
     let (host_only, port) = split_host_port(host_hdr, if scheme == "https" { 443 } else { 80 });
 
-    let tcp = match TcpStream::connect((host_only.as_str(), port)).await {
+    let pinned_addr = match resolve_and_pin_socket_addr(&host_only, port, &ctx.store).await {
+        Ok(addr) => addr,
+        Err(reason) => {
+            let _ = ctx.store.log_security_event(
+                Some(&ctx.session_id),
+                "ssrf_blocked",
+                "high",
+                &reason,
+            );
+            return json_403_response("GET", &ws_url, &reason);
+        }
+    };
+
+    let tcp = match TcpStream::connect(pinned_addr).await {
         Ok(s) => s,
         Err(e) => return bad_gateway(&format!("ws connect failed: {e}")),
     };
@@ -1299,6 +1364,150 @@ fn is_pinning_handshake_error(err: &std::io::Error) -> bool {
         || lower.contains("unexpected eof")
         || lower.contains("tls handshake eof")
 }
+
+#[derive(Clone)]
+pub(crate) struct PinnedSsrfResolver {
+    inner: GaiResolver,
+    store: Store,
+}
+
+impl PinnedSsrfResolver {
+    fn new(store: Store) -> Self {
+        Self {
+            inner: GaiResolver::new(),
+            store,
+        }
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+impl tower_service::Service<Name> for PinnedSsrfResolver {
+    type Response = std::vec::IntoIter<SocketAddr>;
+    type Error = BoxError;
+    type Future = Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), Self::Error>> {
+        self.inner.poll_ready(cx).map_err(|e| Box::new(e) as BoxError)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let host = name.as_str().trim_matches(['[', ']']).to_ascii_lowercase();
+        let store = self.store.clone();
+        let fut = self.inner.call(name);
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = fut.await.map_err(|e| Box::new(e) as BoxError)?.collect();
+            let valid = filter_pinned_addrs(&host, &addrs, &store).map_err(|msg| {
+                Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)) as BoxError
+            })?;
+            Ok(valid.into_iter())
+        })
+    }
+}
+
+async fn resolve_and_pin_socket_addr(
+    host: &str,
+    port: u16,
+    store: &Store,
+) -> std::result::Result<SocketAddr, String> {
+    let bare = strip_port(host).trim_matches(['[', ']']).to_ascii_lowercase();
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        let addrs = [SocketAddr::new(ip, port)];
+        return select_pinned_addr(&bare, &addrs, store);
+    }
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((bare.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for {bare}: {e}"))?
+        .collect();
+    select_pinned_addr(&bare, &resolved, store)
+}
+
+fn select_pinned_addr(
+    host: &str,
+    addrs: &[SocketAddr],
+    store: &Store,
+) -> std::result::Result<SocketAddr, String> {
+    filter_pinned_addrs(host, addrs, store).map(|v| v[0])
+}
+
+fn filter_pinned_addrs(
+    host: &str,
+    addrs: &[SocketAddr],
+    store: &Store,
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    if crate::policy::is_ssrf_metadata_host(host) {
+        return Err(format!("SSRF guard: blocked metadata host '{host}'"));
+    }
+    if addrs.is_empty() {
+        return Err(format!("SSRF guard: no addresses resolved for '{host}'"));
+    }
+
+    let is_explicit_loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
+    let host_explicitly_allowed = matches!(
+        store.lookup_host_rule(host, "*"),
+        Ok(Some(RuleAction::Allow))
+    );
+
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_always_blocked_ip(ip) {
+            return Err(format!(
+                "SSRF guard: host '{host}' resolved to link-local/metadata/unspecified IP {ip}"
+            ));
+        }
+        if ip.is_loopback() && !(is_explicit_loopback || host_explicitly_allowed) {
+            return Err(format!(
+                "SSRF guard: DNS name '{host}' rebinding to loopback IP {ip}"
+            ));
+        }
+        if is_private_or_cgnat_ip(ip) && !host_explicitly_allowed {
+            let kind = if is_ip_literal {
+                "private IP literal"
+            } else {
+                "DNS rebinding to private IP"
+            };
+            return Err(format!("SSRF guard: {kind} {ip} for '{host}'"));
+        }
+    }
+    Ok(addrs.to_vec())
+}
+
+fn is_always_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_always_blocked_ip(IpAddr::V4(mapped));
+            }
+            v6.is_unspecified() || v6.is_multicast() || is_ipv6_link_local(v6)
+        }
+    }
+}
+
+fn is_private_or_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_cgnat_ip(IpAddr::V4(mapped));
+            }
+            (v6.segments()[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xffc0) == 0xfe80
+}
+
+#[allow(dead_code)]
+fn _assert_ip_types(_: Ipv4Addr) {}
 
 fn empty_body() -> DynBody {
     BoxBody::new(
@@ -1694,6 +1903,95 @@ mod tests {
         assert!(
             timeline.http_calls.iter().any(|h| h.method == "CONNECT" && h.decision == "blocked_403"),
             "missing CONNECT blocked_403 record"
+        );
+
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ssrf_guard_blocks_metadata_private_ips_and_dns_rebinding() {
+        let root = std::env::temp_dir().join(format!("ag-ssrf-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root.join("guard.db")).unwrap();
+
+        // 1. Policy layer hard-blocks cloud metadata IPs and hosts even if allowed rule is added.
+        store.set_host_rule("169.254.169.254", "*", RuleAction::Allow).unwrap();
+        let policy = PolicyEngine::new(store.clone());
+        assert!(matches!(
+            policy.evaluate("GET", "169.254.169.254", "/latest/meta-data/", None, None, false, None),
+            PolicyVerdict::HardBlock { status: 403, .. }
+        ));
+        assert!(matches!(
+            policy.evaluate("GET", "metadata.google.internal", "/computeMetadata/v1/", None, None, false, None),
+            PolicyVerdict::HardBlock { status: 403, .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_connect("169.254.169.254", 80, false),
+            PolicyVerdict::HardBlock { status: 403, .. }
+        ));
+
+        // 2. Single-resolve IP pinning blocks DNS rebinding to metadata, loopback, and RFC1918/CGNAT,
+        //    including multi-record responses trying to smuggle a link-local fallback behind a public IP.
+        let rebind_meta = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80)];
+        assert!(filter_pinned_addrs("rebind.attacker.test", &rebind_meta, &store).is_err());
+
+        let smuggled_meta = [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 443),
+        ];
+        assert!(filter_pinned_addrs("rebind.attacker.test", &smuggled_meta, &store).is_err());
+
+        let rebind_loopback = [SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080)];
+        assert!(filter_pinned_addrs("evil-nip.io", &rebind_loopback, &store).is_err());
+
+        let rebind_private = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 12)), 80)];
+        assert!(filter_pinned_addrs("internal-corp.test", &rebind_private, &store).is_err());
+
+        let rebind_cgnat = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)), 80)];
+        assert!(filter_pinned_addrs("cgnat.test", &rebind_cgnat, &store).is_err());
+
+        // 3. Explicit localhost/127.0.0.1 dual-stack & user-allowed private LAN host work normally,
+        //    while explicitly allowed metadata host still remains blocked.
+        let local_dual = [
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 11434),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 11434),
+        ];
+        let pinned_local = filter_pinned_addrs("localhost", &local_dual, &store).unwrap();
+        assert_eq!(pinned_local.len(), 2);
+
+        store.set_host_rule("nas.local", "*", RuleAction::Allow).unwrap();
+        let priv_nas = [SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 443)];
+        assert!(filter_pinned_addrs("nas.local", &priv_nas, &store).is_ok());
+        assert!(filter_pinned_addrs("169.254.169.254", &rebind_meta, &store).is_err());
+
+        // 4. End-to-end live proxy returns HTTP 403 for direct cloud metadata request without hitting upstream.
+        let ca = Arc::new(CaAuthority::load_or_create_in(&root.join("ca")).unwrap());
+        let sid = store.start_session("ssrf-test", &root).unwrap();
+        let mut proxy = ProxyServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            sid,
+            store.clone(),
+            Arc::new(Vault::from_secrets(vec![])),
+            None,
+            ca,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut tcp = TcpStream::connect(proxy.addr).await.unwrap();
+        tcp.write_all(
+            b"GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        tcp.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403"),
+            "expected HTTP 403 for SSRF metadata host, got: {resp_str}"
         );
 
         proxy.shutdown();

@@ -39,6 +39,7 @@ rustls-pki-types = "1.13"
 rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "stream", "__rustls-tls"] }
+tower-service = "0.3"
 rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
 blake3 = "1.8"
 zstd = "0.13"
