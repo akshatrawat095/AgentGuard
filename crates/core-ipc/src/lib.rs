@@ -310,6 +310,12 @@ pub fn evaluate_hook_tool_use(tool_name: &str, input: &serde_json::Value) -> (bo
             "remove-item -recurse",
             "format-volume",
         ];
+        if cmd_targets_sensitive_env(&cmd) {
+            return (
+                false,
+                Some("Blocked by AgentGuard PreToolUse policy: reading or modifying .env* secret files is forbidden.".into()),
+            );
+        }
         for pat in dangerous {
             if cmd.contains(pat) {
                 return (
@@ -345,7 +351,8 @@ pub fn evaluate_hook_tool_use(tool_name: &str, input: &serde_json::Value) -> (bo
             .unwrap_or(&raw)
             .to_ascii_lowercase()
             .replace('\\', "/");
-        if path_val.contains("/.ssh")
+        if path_is_sensitive_env(&path_val)
+            || path_val.contains("/.ssh")
             || path_val.starts_with(".ssh")
             || path_val.contains("/.aws")
             || path_val.starts_with(".aws")
@@ -354,12 +361,41 @@ pub fn evaluate_hook_tool_use(tool_name: &str, input: &serde_json::Value) -> (bo
         {
             return (
                 false,
-                Some("Blocked by AgentGuard PreToolUse policy: direct access to ~/.ssh or ~/.aws is forbidden.".into()),
+                Some("Blocked by AgentGuard PreToolUse policy: direct access to .env*, ~/.ssh, or ~/.aws is forbidden.".into()),
             );
         }
     }
 
     (true, None)
+}
+
+fn is_sensitive_env_filename(name: &str) -> bool {
+    name.starts_with(".env")
+        && !matches!(
+            name,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        )
+}
+
+fn path_is_sensitive_env(path_norm: &str) -> bool {
+    let base = path_norm.rsplit('/').next().unwrap_or(path_norm);
+    is_sensitive_env_filename(base)
+}
+
+fn cmd_targets_sensitive_env(cmd_lower: &str) -> bool {
+    cmd_lower
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '=' | '`'
+                )
+        })
+        .any(|tok| {
+            let norm = tok.replace('\\', "/");
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            is_sensitive_env_filename(base)
+        })
 }
 
 async fn handle_request(state: &IpcServerState, peer_pid: Option<u32>, req: IpcRequest) -> IpcResponse {
@@ -1135,5 +1171,23 @@ mod tests {
             &serde_json::json!({"CommandLine": "cargo test --workspace"}),
         );
         assert!(ok_safe);
+
+        let (ok_env_cmd, _) = evaluate_hook_tool_use(
+            "run_command",
+            &serde_json::json!({"CommandLine": "cat .env.local"}),
+        );
+        assert!(!ok_env_cmd);
+
+        let (ok_env_file, _) = evaluate_hook_tool_use(
+            "view_file",
+            &serde_json::json!({"AbsolutePath": r"E:\portfolio\.env"}),
+        );
+        assert!(!ok_env_file);
+
+        let (ok_env_example, _) = evaluate_hook_tool_use(
+            "view_file",
+            &serde_json::json!({"AbsolutePath": r"E:\portfolio\.env.example"}),
+        );
+        assert!(ok_env_example);
     }
 }

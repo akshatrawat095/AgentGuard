@@ -146,7 +146,26 @@ pub fn evaluate_tool_call(
     let args_str = arguments.to_string().to_ascii_lowercase();
 
     // Flag high-risk destructive SQL/shell/credential accesses.
-    let targets_sensitive = args_str.contains(".ssh")
+    let targets_env = args_str
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ':' | ',' | '{' | '}' | '[' | ']' | ';' | '|' | '&' | '='
+                )
+        })
+        .any(|tok| {
+            let norm = tok.replace('\\', "/");
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            base.starts_with(".env")
+                && !matches!(
+                    base,
+                    ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+                )
+        });
+
+    let targets_sensitive = targets_env
+        || args_str.contains(".ssh")
         || args_str.contains(".aws")
         || args_str.contains("id_rsa")
         || args_str.contains("drop table")
@@ -524,5 +543,18 @@ mod tests {
         assert_eq!(unwrapped["mcpServers"]["postgres"]["args"][0], "-y");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_blocks_env_reads_but_allows_env_example() {
+        let tracker = SchemaTracker::default();
+        assert!(matches!(
+            evaluate_tool_call(&tracker, "fs", "read_file", &json!({"path": "/repo/.env.local"})),
+            McpDecision::Block(_)
+        ));
+        assert_eq!(
+            evaluate_tool_call(&tracker, "fs", "read_file", &json!({"path": "/repo/.env.example"})),
+            McpDecision::Allow
+        );
     }
 }

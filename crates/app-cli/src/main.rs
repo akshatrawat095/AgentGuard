@@ -740,10 +740,11 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
         HookCommands::Check { tool, format } => {
             let mut raw = String::new();
             std::io::stdin().read_to_string(&mut raw)?;
-            let val: serde_json::Value = if raw.trim().is_empty() {
+            let raw_clean = raw.trim_start_matches('\u{feff}');
+            let val: serde_json::Value = if raw_clean.trim().is_empty() {
                 serde_json::json!({})
             } else {
-                serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({ "raw": raw }))
+                serde_json::from_str(raw_clean).unwrap_or_else(|_| serde_json::json!({ "raw": raw_clean }))
             };
 
             let has_tool_call = val.get("toolCall").is_some();
