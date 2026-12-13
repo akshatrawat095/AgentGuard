@@ -36,9 +36,11 @@
 
 ---
 
-## Why This Exists
+## What Is AgentGuard?
 
-Running coding agents with shell access leaves three real gaps that terminal prompts alone do not cover:
+**AgentGuard** is an out-of-process runtime guardrail and local flight recorder for AI coding agents. Instead of trusting an agent's own interactive terminal prompts—or installing system-wide root certificates and kernel drivers—you launch any CLI agent or script through `agentguard run -- <command>`. AgentGuard wraps that child process behind a local HTTP/HTTPS proxy, a phantom `.env` vault, and a turn-coupled snapshotter, while logging every request, LLM turn, MCP frame, and workspace diff to a local SQLite WAL store.
+
+Everything runs strictly in userspace on your workstation (Windows, macOS, and Linux). Safe read traffic passes silently, dangerous outbound writes freeze mid-flight on an always-on-top **Toast HUD** (or headless `--interactive` terminal prompt), real secrets stay out of the child's environment, and mutating turns pair with incremental workspace + WAL-safe SQLite checkpoints you can rewind in milliseconds.
 
 <table>
   <tr>
@@ -177,6 +179,14 @@ flowchart LR
   SNAP --> STORE
   STORE --> UI["Firewall Console · Timeline + Rewind"]
 ```
+
+### Under the Hood
+
+1. **Scoped proxy without OS trust-store edits:** `agentguard run` launches your agent as a supervised child, starts a local HTTP/HTTPS/WebSocket proxy, and injects `~/.agentguard/ca/bundle.pem` via `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT`—merging existing corporate CAs while leaving `NO_PROXY` untouched so localhost databases and dev servers never hit the proxy. Local LLM runtimes (`OLLAMA_HOST`, loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) get dedicated loopback forwarders automatically.
+2. **Smart Guard policy, SSRF pinning & Toast HUD:** LLM hosts, major package registries, and read-only `GET`/`HEAD`/`OPTIONS` requests auto-pass. Mutating verbs (`DELETE`, `PUT`, `PATCH`), cloud infra writes, GraphQL mutations, and unapproved external calls pause mid-flight on the lazy-spawned Tauri Toast HUD over peer-PID verified IPC and ephemeral 256-bit UI tokens (with a `400 ms` accidental-keypress grace window). Single-resolve DNS IP pinning blocks cloud metadata IPs (`169.254.169.254`, `metadata.google.internal`, `100.100.100.200`) and private DNS rebinding; certificate-pinned binaries (`rustls`, etc.) downgrade on TLS alerts to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`).
+3. **Phantom `.env` vault & multi-encoding leak scan:** By default (`SafeEnvOnly`), secrets from `.env*` files are replaced only inside the wrapped child's environment (`envp`) with format-preserving `PHANTOM_` tokens (`sk_live_PHANTOM_...`), keeping concurrent local servers intact (use `--strict-env-mask` to mask untracked disk files too via a `ChaCha20-Poly1305` recovery journal). Outbound requests swap real values back strictly for allow-listed target hosts, scrub LLM payloads, and block raw, JSON-escaped, Base64, and URL-encoded secret leaks with explicit `403`.
+4. **Turn-coupled workspace + SQLite Online Backup rewind:** Zero-buffered SSE/NDJSON taps trigger incremental **BLAKE3 + zstd** file snapshots and **WAL-safe SQLite Online Backups** (`60 ms` synchronous cap, `50 MB` DB size cap) on baseline, mutating tool turns, and session end, with path/symlink confinement checks during `agentguard rollback` / `rewind`.
+5. **MCP schema-drift wiretap, `PreToolUse` hooks & OS sandbox:** `agentguard mcp wrap` pins stdio `tools/list` definitions (`description` + `inputSchema`) via canonical JSON + BLAKE3 hashing to block rug-pull mutations before tool execution; `agentguard hook install` adds `PreToolUse` dangerous-command and `.env*` guards; and `--sandbox` enforces native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt).
 
 <h2 id="compatibility">Agent &amp; Runtime Support</h2>
 
