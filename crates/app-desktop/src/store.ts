@@ -234,10 +234,14 @@ export const useGuardStore = create<GuardState>((set, get) => ({
       method: prompt.method,
       action: "allow",
     });
+    await invoke("resolve_approval", { id: prompt.id, action: "block_and_mock403" }).catch(
+      () => undefined
+    );
     set((s) => ({
       pending: s.pending.filter((p) => p.id !== prompt.id),
       statusMessage: `Pre-approved ${prompt.method} ${prompt.host} for retry`,
     }));
+    await get().refreshStatus();
   },
 
   rewindTo: async (checkpointId, turnId, workspace) => {

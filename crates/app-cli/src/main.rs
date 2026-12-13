@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use core_ipc::{
     ApprovalHandler, IpcApprovalAction, IpcRequest, IpcResponse, IpcServer, IpcServerState,
     IpcStreamEvent, NoopApprovals, PendingPromptView, default_ipc_endpoint,
-    evaluate_hook_tool_use, send_ipc_request,
+    evaluate_hook_tool_use, send_ipc_request, session_ipc_endpoint,
 };
 use core_proxy::{ApprovalAction, ApprovalRegistry, CaAuthority, ProxyEvent, ProxyServer, TurnEvent};
 use core_snapshot::{SnapshotEngine, rollback_to_checkpoint, rollback_to_turn};
@@ -27,7 +27,7 @@ use core_vault::{IsolationMode, Vault, recover_pending_sessions, restore_session
 #[command(name = "agentguard", version, about = "Local runtime guardrail, phantom .env vault & instant rewind for coding agents")]
 struct Cli {
     #[command(subcommand)]
-    cmd: Commands,
+    cmd: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -234,7 +234,7 @@ impl ApprovalHandler for ProxyApprovalBridge {
 
 fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     // Crash recovery: restore any orphaned masked .env* files from previous hard exits.
@@ -244,7 +244,17 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        let pal = AnsiPalette::stdout();
+        if pal.enabled {
+            print_stdout_brand_header(&pal, "Runtime Guardrail · Phantom Vault · Instant Rewind");
+            println!();
+        }
+        Cli::command().print_help()?;
+        println!();
+        return Ok(());
+    };
+    match cmd {
         Commands::Run {
             strict_env_mask,
             force_tracked,
@@ -308,7 +318,7 @@ async fn cmd_run(
         Some(w) => w,
         None => std::env::current_dir()?,
     };
-    let ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+    let ws = core_store::canonicalize_clean(&ws);
 
     let store = Store::open_default()?;
     let program = command[0].clone();
@@ -357,11 +367,23 @@ async fn cmd_run(
     );
     let ui_auth_token = ipc_state.ui_auth_token.clone();
     let ipc_events_tx = ipc_state.events_tx.clone();
-    let ipc_srv = IpcServer::start(ipc_state, None).await.ok();
+    let default_ep = default_ipc_endpoint();
+    let ipc_srv = if send_ipc_request(&default_ep, &IpcRequest::Ping).await.is_ok() {
+        IpcServer::start(ipc_state, Some(session_ipc_endpoint(&session_id))).await.ok()
+    } else {
+        match IpcServer::start(ipc_state.clone(), None).await {
+            Ok(srv) => Some(srv),
+            Err(_) => {
+                IpcServer::start(ipc_state, Some(session_ipc_endpoint(&session_id)))
+                    .await
+                    .ok()
+            }
+        }
+    };
     let ipc_ep = ipc_srv
         .as_ref()
         .map(|s| s.endpoint.clone())
-        .unwrap_or_else(default_ipc_endpoint);
+        .unwrap_or(default_ep);
 
     let ui_toast_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -387,34 +409,22 @@ async fn cmd_run(
                         client_timed_out: info.client_timed_out,
                     }));
                     // Lazy-spawn the Tauri Toast HUD only on the first outbound approval pause (zero WebView at idle).
-                    if !no_ui {
-                        if let Ok(mut guard) = ui_child_for_ev.lock() {
-                            let need_spawn = match guard.as_mut() {
-                                None => true,
-                                Some(child) => matches!(child.try_wait(), Ok(Some(_)) | Err(_)),
-                            };
-                            if need_spawn {
-                                if let Some(ui_bin) = find_ui_binary() {
-                                    if let Ok(spawned) = spawn_ui_process(
-                                        &ui_bin,
-                                        &["--mode=toast".into(), "--endpoint".into(), ui_ep.clone()],
-                                        &ui_tok,
-                                    ) {
-                                        *guard = Some(spawned);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let toast_active = if !no_ui {
+                        ensure_toast_ui_running(&ui_child_for_ev, &ui_ep, &ui_tok)
+                    } else {
+                        false
+                    };
                     let pal = AnsiPalette::stderr();
-                    eprintln!(
-                        "\n{} PAUSED {} https://{}{} ({})",
-                        pal.crimson_bold("◧"),
-                        info.method,
-                        info.host,
-                        info.path,
-                        info.reason
-                    );
+                    if interactive || no_ui || !toast_active {
+                        eprintln!(
+                            "\n{} PAUSED {} https://{}{} ({})",
+                            pal.crimson_bold("◧"),
+                            info.method,
+                            info.host,
+                            info.path,
+                            info.reason
+                        );
+                    }
                     if interactive {
                         eprint!(
                             "{} [1] Allow Once  [2] Read-Only  [3] Block 403  [k] Kill & Rewind > ",
@@ -468,7 +478,9 @@ async fn cmd_run(
                         severity: "warn".into(),
                         detail: detail.clone(),
                     });
-                    eprintln!("[agentguard] L4 Host Guard ({host}): {detail}");
+                    if interactive || no_ui || !has_live_toast_ui(&ui_child_for_ev) {
+                        eprintln!("[agentguard] L4 Host Guard ({host}): {detail}");
+                    }
                 }
             }
         }
@@ -512,21 +524,21 @@ async fn cmd_run(
         env_overrides: vault.env_overrides(),
         extra_env,
     };
+    let pal = AnsiPalette::stderr();
+    print_run_startup_banner(
+        &pal,
+        &session_id[..8],
+        proxy.addr,
+        base_cp.checkpoint_id,
+        vault.secrets().len(),
+        sandbox,
+    );
+
     let mut child = if sandbox {
         spawn_contained_supervised_with_ports(&tracker, &session_id, &launch_cfg, &local_llm_ports)?
     } else {
         spawn_supervised(&tracker, &session_id, &launch_cfg)?
     };
-
-    let pal = AnsiPalette::stderr();
-    eprintln!(
-        "{} session={}  proxy=http://{}  baseline_cp={}  secrets={}",
-        pal.teal("◧ agentguard"),
-        &session_id[..8],
-        proxy.addr,
-        base_cp.checkpoint_id,
-        vault.secrets().len()
-    );
 
     let exit_code = tokio::select! {
         res = child.wait() => {
@@ -599,6 +611,7 @@ fn cmd_rollback(turn: Option<i64>, checkpoint: Option<i64>, workspace: Option<Pa
         Some(w) => w,
         None => std::env::current_dir()?,
     };
+    let ws = core_store::canonicalize_clean(&ws);
     let store = Store::open_default()?;
     let report = if let Some(cp_id) = checkpoint {
         rollback_to_checkpoint(&store, &ws, cp_id)?
@@ -629,11 +642,8 @@ fn cmd_checkpoints(session: Option<String>, limit: usize, json: bool) -> Result<
         println!("{} No checkpoints recorded.", pal.teal("◧ AgentGuard"));
         return Ok(());
     }
-    println!(
-        "{} · Checkpoints ({})\n",
-        pal.teal("◧ AgentGuard"),
-        list.len()
-    );
+    print_stdout_brand_header(&pal, &format!("Checkpoints ({})", list.len()));
+    println!();
     let stage_w = list
         .iter()
         .map(|c| c.label.len())
@@ -715,6 +725,7 @@ fn candidate_mcp_paths() -> Vec<(&'static str, PathBuf)> {
         ("Cursor (workspace)", PathBuf::from(".cursor").join("mcp.json")),
         ("Cursor (global)", home.join(".cursor").join("mcp.json")),
         ("Antigravity (global)", home.join(".gemini").join("config").join("mcp_config.json")),
+        ("Antigravity (legacy)", home.join(".gemini").join("antigravity").join("mcp_config.json")),
     ]
 }
 
@@ -934,12 +945,11 @@ fn cmd_doctor(json: bool) -> Result<()> {
     }
 
     let pal = AnsiPalette::stdout();
-    println!(
-        "{} · System Diagnostics ({}/{})\n",
-        pal.teal("◧ AgentGuard"),
-        std::env::consts::OS,
-        std::env::consts::ARCH
+    print_stdout_brand_header(
+        &pal,
+        &format!("System Diagnostics ({}/{})", std::env::consts::OS, std::env::consts::ARCH),
     );
+    println!();
     let check_line = |ok: bool, label: &str, detail: &str| {
         let mark = if ok {
             pal.teal("OK   ")
@@ -1053,11 +1063,8 @@ fn cmd_status(json: bool) -> Result<()> {
         return Ok(());
     }
     let pal = AnsiPalette::stdout();
-    println!(
-        "{} · Recent Sessions ({})\n",
-        pal.teal("◧ AgentGuard"),
-        sessions.len()
-    );
+    print_stdout_brand_header(&pal, &format!("Recent Sessions ({})", sessions.len()));
+    println!();
     if !sessions.is_empty() {
         println!(
             "  {} {} {} {}",
@@ -1124,7 +1131,8 @@ fn cmd_rules(json: bool, sub: Option<RuleCommands>) -> Result<()> {
                     pal.teal("◧ AgentGuard")
                 );
             } else {
-                println!("{} · Host Policy Rules ({})\n", pal.teal("◧ AgentGuard"), rules.len());
+                print_stdout_brand_header(&pal, &format!("Host Policy Rules ({})", rules.len()));
+                println!();
                 println!(
                     "  {} {} {}",
                     pal.cocoa(&format!("{:<8}", "METHOD")),
@@ -1198,6 +1206,132 @@ impl AnsiPalette {
             text.to_string()
         }
     }
+
+    fn espresso(&self, text: &str) -> String {
+        if self.enabled {
+            format!("\x1b[1;38;2;196;168;144m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
+}
+
+/// Renders the AgentGuard split-monogram mark (Espresso `#4A342B`, Teal `#1F6A71`,
+/// Cream `#FCF8F2` 'A', Crimson `#B02531' pip) using Unicode half-blocks (`▀`/`▄`/`█`).
+fn render_brand_logo(compact: bool) -> Vec<String> {
+    const E: Option<(u8, u8, u8)> = Some((74, 52, 43));   // #4A342B Espresso
+    const T: Option<(u8, u8, u8)> = Some((31, 106, 113)); // #1F6A71 Teal
+    const C: Option<(u8, u8, u8)> = Some((252, 248, 242)); // #FCF8F2 Cream
+    const R: Option<(u8, u8, u8)> = Some((176, 37, 49));  // #B02531 Crimson
+    const X: Option<(u8, u8, u8)> = None;
+
+    const FULL_GRID: [[Option<(u8, u8, u8)>; 14]; 10] = [
+        [X, X, E, E, E, E, E, T, T, T, T, T, X, X],
+        [X, E, E, E, E, E, E, T, T, T, T, T, T, X],
+        [E, E, E, E, E, E, C, C, T, T, R, R, T, T],
+        [E, E, E, E, E, C, E, T, C, T, R, R, T, T],
+        [E, E, E, E, E, C, E, T, C, T, T, T, T, T],
+        [E, E, E, E, C, C, C, C, C, C, T, T, T, T],
+        [E, E, E, E, C, E, T, T, T, C, T, T, T, T],
+        [E, E, E, C, E, T, T, T, T, T, C, T, T, T],
+        [X, E, E, E, T, T, T, T, T, T, T, T, T, X],
+        [X, X, E, E, T, T, T, T, T, T, T, T, X, X],
+    ];
+    const COMPACT_GRID: [[Option<(u8, u8, u8)>; 8]; 4] = [
+        [X, E, E, E, T, T, R, X],
+        [E, E, C, T, C, T, T, T],
+        [E, C, C, C, C, T, T, T],
+        [X, C, E, T, C, T, T, X],
+    ];
+
+    let rows: Vec<&[Option<(u8, u8, u8)>]> = if compact {
+        COMPACT_GRID.iter().map(|r| r.as_slice()).collect()
+    } else {
+        FULL_GRID.iter().map(|r| r.as_slice()).collect()
+    };
+
+    let mut out = Vec::with_capacity(rows.len() / 2);
+    for pair in rows.chunks_exact(2) {
+        let top = pair[0];
+        let bot = pair[1];
+        let mut line = String::new();
+        for (t, b) in top.iter().zip(bot.iter()) {
+            match (t, b) {
+                (Some(tc), Some(bc)) if tc == bc => {
+                    line.push_str(&format!("\x1b[38;2;{};{};{}m█\x1b[0m", tc.0, tc.1, tc.2));
+                }
+                (Some(tc), Some(bc)) => {
+                    line.push_str(&format!(
+                        "\x1b[38;2;{};{};{};48;2;{};{};{}m▀\x1b[0m",
+                        tc.0, tc.1, tc.2, bc.0, bc.1, bc.2
+                    ));
+                }
+                (Some(tc), None) => {
+                    line.push_str(&format!("\x1b[38;2;{};{};{}m▀\x1b[0m", tc.0, tc.1, tc.2));
+                }
+                (None, Some(bc)) => {
+                    line.push_str(&format!("\x1b[38;2;{};{};{}m▄\x1b[0m", bc.0, bc.1, bc.2));
+                }
+                (None, None) => line.push(' '),
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+fn print_stdout_brand_header(pal: &AnsiPalette, subtitle: &str) {
+    if !pal.enabled {
+        println!("◧ AgentGuard · {subtitle}");
+        return;
+    }
+    let mark = render_brand_logo(false);
+    let ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let text_lines = [
+        String::new(),
+        format!("{}  {}", pal.teal("AgentGuard"), pal.cocoa(&ver)),
+        pal.espresso(subtitle),
+        String::new(),
+        String::new(),
+    ];
+    for (badge, info) in mark.iter().zip(text_lines.iter()) {
+        if info.is_empty() {
+            println!("  {badge}");
+        } else {
+            println!("  {badge}   {info}");
+        }
+    }
+}
+
+fn print_run_startup_banner(
+    pal: &AnsiPalette,
+    short_sid: &str,
+    proxy_addr: SocketAddr,
+    baseline_cp: i64,
+    secrets_len: usize,
+    sandbox: bool,
+) {
+    if !pal.enabled {
+        eprintln!(
+            "◧ agentguard session={short_sid}  proxy=http://{proxy_addr}  baseline_cp={baseline_cp}  secrets={secrets_len}"
+        );
+        return;
+    }
+    let mark = render_brand_logo(true);
+    let sb = if sandbox { "on" } else { "off" };
+    let line1 = format!(
+        "{} {}  session={}  proxy=http://{}",
+        pal.teal("AgentGuard"),
+        pal.cocoa(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+        short_sid,
+        proxy_addr
+    );
+    let line2 = format!(
+        "baseline_cp={}  secrets={}  sandbox={}",
+        baseline_cp, secrets_len, sb
+    );
+    eprintln!("{}  {}", mark[0], line1);
+    eprintln!("{}  {}", mark[1], line2);
 }
 
 fn clean_path_str(raw: &str) -> &str {
@@ -1260,6 +1394,42 @@ async fn cmd_daemon() -> Result<()> {
     Ok(())
 }
 
+fn has_live_toast_ui(ui_child: &Arc<std::sync::Mutex<Option<std::process::Child>>>) -> bool {
+    if let Ok(mut guard) = ui_child.lock() {
+        if let Some(child) = guard.as_mut() {
+            return matches!(child.try_wait(), Ok(None));
+        }
+    }
+    false
+}
+
+fn ensure_toast_ui_running(
+    ui_child: &Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    ui_ep: &str,
+    ui_tok: &str,
+) -> bool {
+    let Ok(mut guard) = ui_child.lock() else {
+        return false;
+    };
+    let alive = guard
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+    if alive {
+        return true;
+    }
+    if let Some(ui_bin) = find_ui_binary() {
+        if let Ok(spawned) = spawn_ui_process(
+            &ui_bin,
+            &["--mode=toast".into(), "--endpoint".into(), ui_ep.to_string()],
+            ui_tok,
+        ) {
+            *guard = Some(spawned);
+            return true;
+        }
+    }
+    false
+}
+
 fn find_ui_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -1301,12 +1471,12 @@ mod tests {
     fn cli_supports_rewind_alias_positional_id_and_claude_default_hook() {
         let cli = Cli::try_parse_from(["agentguard", "rewind", "42"]).unwrap();
         match cli.cmd {
-            Commands::Rollback {
+            Some(Commands::Rollback {
                 id,
                 turn,
                 checkpoint,
                 ..
-            } => {
+            }) => {
                 assert_eq!(id, Some(42));
                 assert_eq!(turn, None);
                 assert_eq!(checkpoint, None);
@@ -1316,7 +1486,7 @@ mod tests {
 
         let cli_flag = Cli::try_parse_from(["agentguard", "rollback", "--checkpoint", "7"]).unwrap();
         match cli_flag.cmd {
-            Commands::Rollback { checkpoint, id, .. } => {
+            Some(Commands::Rollback { checkpoint, id, .. }) => {
                 assert_eq!(checkpoint, Some(7));
                 assert_eq!(id, None);
             }
@@ -1325,10 +1495,20 @@ mod tests {
 
         let cli_hook = Cli::try_parse_from(["agentguard", "hook", "install"]).unwrap();
         match cli_hook.cmd {
-            Commands::Hook {
+            Some(Commands::Hook {
                 sub: HookCommands::Install { target, .. },
-            } => assert_eq!(target, HookTarget::Claude),
+            }) => assert_eq!(target, HookTarget::Claude),
             _ => panic!("expected Hook Install command"),
         }
+
+        let full = render_brand_logo(false);
+        assert_eq!(full.len(), 5);
+        assert!(full.iter().any(|l| l.contains("74;52;43")));
+        assert!(full.iter().any(|l| l.contains("31;106;113")));
+        assert!(full.iter().any(|l| l.contains("252;248;242")));
+        assert!(full.iter().any(|l| l.contains("176;37;49")));
+
+        let mini = render_brand_logo(true);
+        assert_eq!(mini.len(), 2);
     }
 }

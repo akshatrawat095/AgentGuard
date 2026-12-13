@@ -2,7 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.1.0] - Unreleased
+## [0.1.1] - 2026-12-13
+
+### Fixed
+- **LLM API-Key Header & Query Unmasking (`core-proxy`):** Unmasked `PHANTOM_` credentials strictly for each secret's `allowed_hosts` in request headers (`Authorization`, `x-api-key`, `x-goog-api-key`), URL query parameters, and WebSocket handshakes even on `is_llm` providers (`api.openai.com`, `api.anthropic.com`, `generativelanguage.googleapis.com`), while keeping prompt request bodies redacted.
+- **Codex CLI (ChatGPT OAuth) & Gemini OAuth Turns (`core-proxy`):** Added `chatgpt.com` and `cloudcode-pa.googleapis.com` to `LLM_HOSTS`, mapped `chatgpt.com` to the `openai` provider, and added Responses API item support (`local_shell_call`, `shell_call`, `custom_tool_call`) in `SseTurnTap`.
+- **Git Smart HTTP Reads (`core-proxy`):** Treated `POST */git-upload-pack` (`git clone` / `git fetch` / `git pull`) on `CODE_HOSTS` as read-only (`AutoPass`) while keeping `POST */git-receive-pack` (`git push`) paused for approval.
+- **Windows `git` & `cargo` TLS Zero-Root Support (`core-supervisor`):** Injected `GIT_SSL_CAINFO`, `GIT_CONFIG_COUNT` (`http.sslBackend=openssl`, `http.sslCAInfo`), `CARGO_HTTP_CAINFO`, and `CARGO_HTTP_CHECK_REVOKE=false` (when unset) so HTTPS `git` and `cargo` commands pass without OS root trust edits.
+- **Windows `.cmd` MCP & Real `~/.claude.json` Wrapping (`core-mcp` + `app-cli`):** Added `.exe`/`.cmd`/`.bat` lookup to `mcp run` so `npx` MCP servers run on Windows, supported nested `projects.*.mcpServers` and empty Claude state files during `mcp wrap`/`unwrap`, and added `~/.gemini/antigravity/mcp_config.json`.
+- **Windows `\\?\` Path Normalization (`core-store` + `core-sandbox` + `core-snapshot` + `app-cli`):** Stripped Windows verbatim `\\?\` prefixes across canonical workspace paths and file watcher events so `--sandbox` `.cmd` processes stay in the workspace and incremental snapshots/rollbacks align cleanly, plus cleared read-only flags before deleting new files on rollback.
+- **TUI Terminal Cleanliness & Toast Queue Fixes (`app-cli` + `app-desktop`):** Suppressed `PAUSED` / `L4 Host Guard` `stderr` lines when the GUI Toast HUD launched, defaulted CLI `tracing` logs to `error`, removed toast flicker on queued `resolve_approval`, and cleared expired prompts from backend state on `[1] Pre-Approve Retry`.
+- **WebSocket Guard Parity (`core-proxy`):** Applied header leak detection and `PolicyEngine` rules before WebSocket upgrades, plus URL/header leak blocking toward LLM hosts while still redacting LLM prompt request bodies.
+- **Read-Only GitHub GraphQL & Compressed MCP Inspection (`core-proxy`):** Auto-passed verified non-mutation `POST /graphql` queries on `CODE_HOSTS` (`api.github.com`, `gitlab.com`) while keeping mutations prompted, and bounded-decoded gzip/deflate/br HTTP MCP responses before `tools/list` schema pinning.
+- **Concurrent Multi-Session IPC Isolation (`core-ipc` + `app-cli`):** Added `session_ipc_endpoint` fallback when `default_ipc_endpoint()` is already held by another session or `tray`/`daemon`, and stopped Unix IPC startup from unlinking active listener sockets.
+- **Node `fetch()` Fallback Hardening (`core-supervisor`):** Fixed `undici-shim.cjs` for null-body HTTP status codes (`204`, `205`, `304`), added `AbortSignal` propagation, and wired TLS/socket `'error'` listeners so unhandled errors cannot crash Node.
+- **CLI Brand Mark (`app-cli`):** Added TTY-only truecolor Split-Monogram logo matching `SplitMonogramMark` (`agentguard`, `doctor`, `status`, `rules`, `checkpoints`, `run`) while staying completely silent in non-TTY pipes, `--json`, `mcp run`, and `hook check`.
+
+## [0.1.0] - 2026-12-13
 
 ### Added
 - **Zero-Root Scoped HTTPS Proxy & SSRF Guard (`core-proxy`):** Generates local `~/.agentguard/ca/bundle.pem` chaining system roots, existing CA env bundles, and local MITM root for wrapped child sessions (`SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `DENO_CERT`) plus Node `undici` shim without modifying the OS trust store, and enforces single-resolve DNS IP pinning blocking cloud metadata endpoints and private-IP DNS rebinding (`403`).

@@ -38,7 +38,7 @@ pub fn provider_from_host(host: &str) -> &'static str {
         "ollama"
     } else if h.contains("anthropic") {
         "anthropic"
-    } else if h.contains("openai") {
+    } else if h.contains("openai") || h.contains("chatgpt") {
         "openai"
     } else if h.contains("googleapis") || h.contains("google") {
         "gemini"
@@ -291,10 +291,11 @@ impl SseTurnTap {
                 }
             }
 
-            // OpenAI Responses: response.output_item.added / done
+            // OpenAI Responses / Codex CLI: function_call, local_shell_call, shell_call, custom_tool_call
             if ev_type == "response.output_item.added" || ev_type == "response.output_item.done" {
                 if let Some(item) = val.get("item") {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("function_call") {
+                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if item_type == "function_call" {
                         if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                             let args_val = item
                                 .get("arguments")
@@ -302,6 +303,23 @@ impl SseTurnTap {
                                 .and_then(|s| serde_json::from_str::<Value>(s).ok());
                             self.record_tool(name, args_val.as_ref());
                         }
+                    } else if matches!(
+                        item_type,
+                        "local_shell_call" | "shell_call" | "custom_tool_call"
+                    ) {
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(match item_type {
+                                "custom_tool_call" => "apply_patch",
+                                _ => "shell",
+                            });
+                        let args_val = item.get("action").cloned().or_else(|| {
+                            item.get("input")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        });
+                        self.record_tool(name, args_val.as_ref());
                     }
                 }
             }
@@ -611,6 +629,32 @@ mod tests {
             }
         }
         assert!(saw_snap);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_chatgpt_responses_tools_trigger_mutating_snapshot() {
+        assert_eq!(provider_from_host("chatgpt.com"), "openai");
+
+        let dir = std::env::temp_dir().join(format!("ag-codex-tap-{}", core_store::now_ms()));
+        let ws = dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("index.ts"), "export const x = 1;\n").unwrap();
+
+        let store = Store::open(&dir.join("db.sqlite")).unwrap();
+        let sid = store.start_session("codex", &ws).unwrap();
+        let tid = store.start_turn(&sid, 1, "openai").unwrap();
+        let snap = Arc::new(SnapshotEngine::open(ws, sid.clone(), store.clone()).unwrap());
+        let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+        let mut tap = SseTurnTap::new(tid, 1, "openai", sid, store.clone(), Some(snap), tx);
+        let ev1 = b"event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\"}}\n\n";
+        assert_eq!(tap.feed(ev1), ev1);
+        let ev2 = b"event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n";
+        assert_eq!(tap.feed(ev2), ev2);
+
+        let cp = store.get_checkpoint_for_turn(tid).unwrap();
+        assert_eq!(cp.label, "pre_tool_exec");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

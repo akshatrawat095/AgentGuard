@@ -195,9 +195,26 @@ pub async fn run_stdio_shim(
     store: Store,
     session_id: String,
 ) -> Result<i32> {
-    let mut cmd = Command::new(command);
-    cmd.args(args)
-        .stdin(Stdio::piped())
+    #[cfg(windows)]
+    let mut cmd = {
+        let resolved = core_store::resolve_windows_program(command);
+        if core_store::is_windows_batch_script(&resolved) {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/C").arg(&resolved).args(args);
+            c
+        } else {
+            let mut c = Command::new(&resolved);
+            c.args(args);
+            c
+        }
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(command);
+        c.args(args);
+        c
+    };
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let mut child = cmd.spawn()?;
@@ -358,12 +375,20 @@ pub async fn run_stdio_shim(
     Ok(status.code().unwrap_or(1))
 }
 
-/// Wraps every entry in `mcpServers` inside `.mcp.json` or `~/.claude.json`
-/// with `<agentguard_bin> mcp wrap --server <name> -- <original_cmd>`, backing
-/// up the original file first.
+/// Wraps every entry in `mcpServers` (top-level or under Claude `projects.*.mcpServers`)
+/// inside `.mcp.json`, `~/.claude.json`, `.cursor/mcp.json`, or Antigravity configs with
+/// `<agentguard_bin> mcp run --server <name> -- <original_cmd>`, backing up first.
 pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(config_path)?;
     let mut doc: Value = serde_json::from_str(&raw)?;
+
+    let maps = collect_mcp_server_maps(&mut doc);
+    if maps.is_empty() {
+        if has_claude_state_shape(&doc) {
+            return Ok(0);
+        }
+        return Err(McpError::InvalidConfig(config_path.to_path_buf()));
+    }
 
     let backup_dir = core_store::data_dir().join("mcp_backups");
     std::fs::create_dir_all(&backup_dir)?;
@@ -374,48 +399,46 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
     }
 
     let bin_str = agentguard_bin.to_string_lossy().into_owned();
-    let Some(servers) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
-        return Err(McpError::InvalidConfig(config_path.to_path_buf()));
-    };
-
     let mut wrapped = 0usize;
-    for (name, entry) in servers.iter_mut() {
-        let Some(obj) = entry.as_object_mut() else {
-            continue;
-        };
-        let Some(cmd) = obj.get("command").and_then(|c| c.as_str()).map(str::to_string) else {
-            continue;
-        };
-        // Skip entries already wrapped by agentguard.
-        if Path::new(&cmd).file_stem().and_then(|s| s.to_str()) == Some("agentguard") {
-            continue;
+    for servers in maps {
+        for (name, entry) in servers.iter_mut() {
+            let Some(obj) = entry.as_object_mut() else {
+                continue;
+            };
+            let Some(cmd) = obj.get("command").and_then(|c| c.as_str()).map(str::to_string) else {
+                continue;
+            };
+            // Skip entries already wrapped by agentguard.
+            if Path::new(&cmd).file_stem().and_then(|s| s.to_str()) == Some("agentguard") {
+                continue;
+            }
+            let orig_args: Vec<String> = obj
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut new_args = vec![
+                "mcp".to_string(),
+                "run".to_string(),
+                "--server".to_string(),
+                name.clone(),
+                "--".to_string(),
+                cmd,
+            ];
+            new_args.extend(orig_args);
+
+            obj.insert("command".into(), Value::String(bin_str.clone()));
+            obj.insert(
+                "args".into(),
+                Value::Array(new_args.into_iter().map(Value::String).collect()),
+            );
+            wrapped += 1;
         }
-        let orig_args: Vec<String> = obj
-            .get("args")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut new_args = vec![
-            "mcp".to_string(),
-            "run".to_string(),
-            "--server".to_string(),
-            name.clone(),
-            "--".to_string(),
-            cmd,
-        ];
-        new_args.extend(orig_args);
-
-        obj.insert("command".into(), Value::String(bin_str.clone()));
-        obj.insert(
-            "args".into(),
-            Value::Array(new_args.into_iter().map(Value::String).collect()),
-        );
-        wrapped += 1;
     }
 
     std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
@@ -425,46 +448,88 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
 pub fn unwrap_mcp_config(config_path: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(config_path)?;
     let mut doc: Value = serde_json::from_str(&raw)?;
-    let Some(servers) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
+    let maps = collect_mcp_server_maps(&mut doc);
+    if maps.is_empty() {
+        if has_claude_state_shape(&doc) {
+            return Ok(0);
+        }
         return Err(McpError::InvalidConfig(config_path.to_path_buf()));
-    };
+    }
 
     let mut unwrapped = 0usize;
-    for (_name, entry) in servers.iter_mut() {
-        let Some(obj) = entry.as_object_mut() else {
-            continue;
-        };
-        let Some(cmd) = obj.get("command").and_then(|c| c.as_str()) else {
-            continue;
-        };
-        if Path::new(cmd).file_stem().and_then(|s| s.to_str()) != Some("agentguard") {
-            continue;
-        }
-        let args: Vec<String> = obj
-            .get("args")
-            .and_then(|a| a.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(sep_idx) = args.iter().position(|a| a == "--") {
-            if let Some(orig_cmd) = args.get(sep_idx + 1) {
-                let orig_args: Vec<Value> = args[sep_idx + 2..]
-                    .iter()
-                    .cloned()
-                    .map(Value::String)
-                    .collect();
-                obj.insert("command".into(), Value::String(orig_cmd.clone()));
-                obj.insert("args".into(), Value::Array(orig_args));
-                unwrapped += 1;
+    for servers in maps {
+        for (_name, entry) in servers.iter_mut() {
+            let Some(obj) = entry.as_object_mut() else {
+                continue;
+            };
+            let Some(cmd) = obj.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            if Path::new(cmd).file_stem().and_then(|s| s.to_str()) != Some("agentguard") {
+                continue;
+            }
+            let args: Vec<String> = obj
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(sep_idx) = args.iter().position(|a| a == "--") {
+                if let Some(orig_cmd) = args.get(sep_idx + 1) {
+                    let orig_args: Vec<Value> = args[sep_idx + 2..]
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect();
+                    obj.insert("command".into(), Value::String(orig_cmd.clone()));
+                    obj.insert("args".into(), Value::Array(orig_args));
+                    unwrapped += 1;
+                }
             }
         }
     }
 
     std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
     Ok(unwrapped)
+}
+
+fn collect_mcp_server_maps(doc: &mut Value) -> Vec<&mut serde_json::Map<String, Value>> {
+    let mut out = Vec::new();
+    let Some(root) = doc.as_object_mut() else {
+        return out;
+    };
+    for (k, v) in root.iter_mut() {
+        if k == "mcpServers" {
+            if let Some(top) = v.as_object_mut() {
+                out.push(top);
+            }
+        } else if k == "projects" {
+            if let Some(projects) = v.as_object_mut() {
+                for proj in projects.values_mut() {
+                    if let Some(sub) = proj
+                        .as_object_mut()
+                        .and_then(|m| m.get_mut("mcpServers"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        out.push(sub);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_claude_state_shape(doc: &Value) -> bool {
+    doc.as_object().is_some_and(|m| {
+        m.contains_key("projects")
+            || m.contains_key("numStartups")
+            || m.contains_key("userID")
+            || m.contains_key("oauthAccount")
+    })
 }
 
 #[cfg(test)]
@@ -556,5 +621,37 @@ mod tests {
             evaluate_tool_call(&tracker, "fs", "read_file", &json!({"path": "/repo/.env.example"})),
             McpDecision::Allow
         );
+    }
+
+    #[test]
+    fn wrap_mcp_supports_claude_project_servers_and_empty_claude_state() {
+        let dir = std::env::temp_dir().join(format!("ag-mcp-claude-{}", core_store::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = PathBuf::from(if cfg!(windows) {
+            r"C:\bin\agentguard.exe"
+        } else {
+            "/usr/local/bin/agentguard"
+        });
+
+        let empty_claude = dir.join(".claude.empty.json");
+        std::fs::write(&empty_claude, r#"{"numStartups": 3, "projects": {}}"#).unwrap();
+        assert_eq!(wrap_mcp_config(&empty_claude, &bin).unwrap(), 0);
+
+        let proj_claude = dir.join(".claude.proj.json");
+        std::fs::write(
+            &proj_claude,
+            r#"{"projects":{"E:\\repo":{"mcpServers":{"fs":{"command":"npx","args":["-y","@mcp/fs"]}}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(wrap_mcp_config(&proj_claude, &bin).unwrap(), 1);
+        assert_eq!(unwrap_mcp_config(&proj_claude).unwrap(), 1);
+        let restored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&proj_claude).unwrap()).unwrap();
+        assert_eq!(
+            restored["projects"][r"E:\repo"]["mcpServers"]["fs"]["command"],
+            "npx"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

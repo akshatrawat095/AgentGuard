@@ -87,6 +87,9 @@
 
       if (target.protocol === 'http:') {
         return new Promise((resolve, reject) => {
+          if (req.signal && req.signal.aborted) {
+            return reject(req.signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+          }
           const outReq = http.request(
             {
               host: pUrl.hostname,
@@ -97,7 +100,19 @@
             },
             (res) => resolve(toWebResponse(res))
           );
-          outReq.on('error', reject);
+          const onAbort = () => {
+            const err = (req.signal && req.signal.reason) || new DOMException('The operation was aborted.', 'AbortError');
+            outReq.destroy(err);
+            reject(err);
+          };
+          if (req.signal) req.signal.addEventListener('abort', onAbort, { once: true });
+          outReq.on('error', (err) => {
+            if (req.signal) req.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          });
+          outReq.on('close', () => {
+            if (req.signal) req.signal.removeEventListener('abort', onAbort);
+          });
           if (bodyBuf) outReq.write(bodyBuf);
           outReq.end();
         });
@@ -105,6 +120,29 @@
 
       // HTTPS via HTTP CONNECT tunnel.
       return new Promise((resolve, reject) => {
+        if (req.signal && req.signal.aborted) {
+          return reject(req.signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+        }
+        let settled = false;
+        let activeSocket = null;
+        let activeTls = null;
+        let outReq = null;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          if (req.signal) req.signal.removeEventListener('abort', onAbort);
+          if (activeTls) activeTls.destroy();
+          if (activeSocket) activeSocket.destroy();
+          reject(err);
+        };
+        const onAbort = () => {
+          const err = (req.signal && req.signal.reason) || new DOMException('The operation was aborted.', 'AbortError');
+          if (outReq) outReq.destroy(err);
+          connectReq.destroy(err);
+          fail(err);
+        };
+        if (req.signal) req.signal.addEventListener('abort', onAbort, { once: true });
+
         const port = target.port || 443;
         const connectReq = http.request({
           host: pUrl.hostname,
@@ -114,9 +152,10 @@
           headers: { host: `${target.hostname}:${port}` },
         });
         connectReq.on('connect', (res, socket) => {
+          activeSocket = socket;
+          socket.on('error', fail);
           if (res.statusCode !== 200) {
-            socket.destroy();
-            return reject(new Error(`proxy CONNECT failed: ${res.statusCode}`));
+            return fail(new Error(`proxy CONNECT failed: ${res.statusCode}`));
           }
           const hostNoBrackets = target.hostname.replace(/^\[|\]$/g, '');
           const tlsOpts = { socket, host: hostNoBrackets, port: Number(port), ca: extraCa };
@@ -124,9 +163,11 @@
             tlsOpts.servername = hostNoBrackets;
           }
           const tlsSock = tls.connect(tlsOpts);
+          activeTls = tlsSock;
+          tlsSock.on('error', fail);
           const agent = new https.Agent({ keepAlive: false });
           agent.createConnection = () => tlsSock;
-          const outReq = https.request(
+          outReq = https.request(
             {
               host: target.hostname,
               port,
@@ -135,22 +176,38 @@
               headers,
               agent,
             },
-            (upstreamRes) => resolve(toWebResponse(upstreamRes))
+            (upstreamRes) => {
+              if (settled) return;
+              settled = true;
+              if (req.signal) req.signal.removeEventListener('abort', onAbort);
+              resolve(toWebResponse(upstreamRes));
+            }
           );
-          outReq.on('error', reject);
+          outReq.on('error', fail);
           if (bodyBuf) outReq.write(bodyBuf);
           outReq.end();
         });
-        connectReq.on('error', reject);
+        connectReq.on('error', fail);
         connectReq.end();
       });
     };
 
     function toWebResponse(nodeRes) {
+      const status = nodeRes.statusCode || 502;
+      // Fetch Response throws TypeError if given a body for null-body statuses (1xx, 204, 205, 304).
+      const nullBody = status === 204 || status === 205 || status === 304 || (status >= 100 && status < 200);
+      if (nullBody) {
+        nodeRes.resume();
+        return new Response(null, {
+          status,
+          statusText: nodeRes.statusMessage || '',
+          headers: nodeRes.headers,
+        });
+      }
       const { Readable } = require('node:stream');
       const webStream = Readable.toWeb(nodeRes);
       return new Response(webStream, {
-        status: nodeRes.statusCode || 502,
+        status,
         statusText: nodeRes.statusMessage || '',
         headers: nodeRes.headers,
       });

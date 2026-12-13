@@ -81,6 +81,58 @@ pub fn runtime_dir() -> PathBuf {
     data_dir().join("run")
 }
 
+/// Strips the Windows verbatim `\\?\` prefix (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) so `cmd.exe`, `.cmd` shims,
+/// and path-watcher events resolve the same canonical strings.
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc_rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Resolves symlinks/relative segments like `std::fs::canonicalize` without
+/// returning a `\\?\` extended prefix on Windows.
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim(resolved)
+}
+
+/// Resolves a bare Windows command name along `PATH` across `.exe`, `.cmd`, and `.bat`.
+pub fn resolve_windows_program(program: &str) -> String {
+    #[cfg(windows)]
+    {
+        let p = Path::new(program);
+        if p.extension().is_none() && p.components().count() <= 1 {
+            if let Ok(path_var) = std::env::var("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    for ext in [".exe", ".cmd", ".bat"] {
+                        let candidate = dir.join(format!("{program}{ext}"));
+                        if candidate.is_file() {
+                            return candidate.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    program.to_string()
+}
+
+/// Returns true when the resolved Windows command should execute via `cmd.exe /C`.
+pub fn is_windows_batch_script(resolved: &str) -> bool {
+    let lower = resolved.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleAction {

@@ -154,7 +154,7 @@ async fn fetch_timeline(
 
 #[tauri::command]
 async fn resolve_approval(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     state: State<'_, UiState>,
     id: String,
     action: JsApprovalAction,
@@ -181,11 +181,6 @@ async fn resolve_approval(
         return Err(message);
     }
 
-    if state.mode == "toast" {
-        if let Some(win) = app.get_webview_window("main") {
-            let _ = win.hide();
-        }
-    }
     Ok(())
 }
 

@@ -928,18 +928,17 @@ async fn forward_http_request(
         raw_body
     };
 
-    // Also unmask phantom tokens inside outbound headers (e.g. Authorization: Bearer ...)
-    // strictly for allowed_hosts.
-    if !is_llm {
-        let keys: Vec<HeaderName> = parts.headers.keys().cloned().collect();
-        for name in keys {
-            if let Some(val) = parts.headers.get(&name) {
-                let (swapped, count) = ctx.vault.unmask_for_host(&bare_host, &method, val.as_bytes());
-                if count > 0 {
-                    if let Ok(hv) = HeaderValue::from_bytes(&swapped) {
-                        parts.headers.insert(name, hv);
-                    }
-                }
+    // Also unmask phantom tokens inside outbound headers (e.g. Authorization: Bearer ...,
+    // x-api-key, x-goog-api-key) and URL queries strictly for each secret's allowed_hosts.
+    unmask_request_headers(&ctx.vault, &bare_host, &method, &mut parts.headers);
+    let mut effective_url = full_url.clone();
+    if local_upstream.is_none() {
+        let (unmasked_url, url_swaps) =
+            ctx.vault
+                .unmask_for_host(&bare_host, &method, effective_url.as_bytes());
+        if url_swaps > 0 {
+            if let Ok(s) = String::from_utf8(unmasked_url) {
+                effective_url = s;
             }
         }
     }
@@ -955,7 +954,7 @@ async fn forward_http_request(
         let _ = &mut final_body;
     }
 
-    let upstream_uri: hyper::Uri = match full_url.parse() {
+    let upstream_uri: hyper::Uri = match effective_url.parse() {
         Ok(u) => u,
         Err(e) => return bad_gateway(&format!("invalid upstream uri {full_url}: {e}")),
     };
@@ -1108,7 +1107,15 @@ async fn forward_http_request(
             .await
             .map(|c| c.to_bytes())
             .unwrap_or_default();
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        let resp_enc = resp_parts
+            .headers
+            .get(hyper::header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok());
+        let decoded_slice = match decode_bounded(resp_enc, &bytes, MAX_INSPECT_BYTES) {
+            Ok(Decompressed::Bytes(b)) => b,
+            _ => bytes.to_vec(),
+        };
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded_slice) {
             if val.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0")
                 && val
                     .get("result")
@@ -1150,7 +1157,75 @@ async fn handle_websocket_upgrade(
     scheme: &str,
 ) -> Response<DynBody> {
     let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
-    let ws_url = format!("{ws_scheme}://{host_hdr}{path}");
+    let mut ws_url = format!("{ws_scheme}://{host_hdr}{path}");
+    let mut ws_headers = req.headers().clone();
+
+    let mut header_leak = ctx
+        .vault
+        .scan_outbound_leaks(ws_url.as_bytes())
+        .into_iter()
+        .next()
+        .map(|h| h.key);
+    if header_leak.is_none() {
+        for (name, val) in &ws_headers {
+            if let Ok(s) = val.to_str() {
+                if let Some(hit) = ctx.vault.scan_outbound_leaks(s.as_bytes()).first() {
+                    header_leak = Some(format!("{}:{name}", hit.key));
+                    break;
+                }
+            }
+        }
+    }
+    let secret_hits = usize::from(header_leak.is_some());
+    match ctx
+        .policy
+        .evaluate("GET", host_hdr, path, header_leak.as_deref(), None, false, None)
+    {
+        PolicyVerdict::AutoPass => {}
+        PolicyVerdict::HardBlock { status, reason } => {
+            let _ = ctx.store.log_http_call(&HttpCallRecord {
+                session_id: ctx.session_id.clone(),
+                turn_id: None,
+                method: "WS".into(),
+                host: bare_host.into(),
+                path: path.into(),
+                status: Some(status),
+                decision: "hard_block".into(),
+                secret_hits,
+                body_preview: None,
+            });
+            return json_403_response("GET", &ws_url, &reason);
+        }
+        PolicyVerdict::Prompt { reason } => {
+            let resolution =
+                await_user_approval(&ctx, "WS", bare_host, path, &reason, secret_hits).await;
+            match resolution {
+                ApprovalAction::AllowOnce
+                | ApprovalAction::AllowReadOnlyForHost
+                | ApprovalAction::AllowAllForHost => {}
+                ApprovalAction::KillAndRewind => {
+                    if let Some(kill) = &ctx.kill_trigger {
+                        kill(&ctx.session_id);
+                    }
+                    return json_403_response("GET", &ws_url, "Session killed and rewound by user");
+                }
+                ApprovalAction::BlockAndMock403 => {
+                    return json_403_response("GET", &ws_url, &reason);
+                }
+            }
+        }
+    }
+
+    unmask_request_headers(&ctx.vault, bare_host, "GET", &mut ws_headers);
+    let (unmasked_url, swaps) = ctx
+        .vault
+        .unmask_for_host(bare_host, "GET", ws_url.as_bytes());
+    if swaps > 0 {
+        if let Ok(s) = String::from_utf8(unmasked_url) {
+            ws_url = s;
+        }
+    }
+
     let (host_only, port) = split_host_port(host_hdr, if scheme == "https" { 443 } else { 80 });
 
     let pinned_addr = match resolve_and_pin_socket_addr(&host_only, port, &ctx.store).await {
@@ -1174,7 +1249,7 @@ async fn handle_websocket_upgrade(
     let mut ws_req = hyper::Request::builder()
         .method("GET")
         .uri(&ws_url);
-    for (k, v) in req.headers() {
+    for (k, v) in &ws_headers {
         ws_req = ws_req.header(k, v);
     }
     let built_req = match ws_req.body(()) {
@@ -1283,6 +1358,25 @@ where
     });
 
     client_resp
+}
+
+fn unmask_request_headers(
+    vault: &Vault,
+    bare_host: &str,
+    method: &str,
+    headers: &mut hyper::HeaderMap,
+) {
+    let keys: Vec<HeaderName> = headers.keys().cloned().collect();
+    for name in keys {
+        if let Some(val) = headers.get(&name) {
+            let (swapped, count) = vault.unmask_for_host(bare_host, method, val.as_bytes());
+            if count > 0 {
+                if let Ok(hv) = HeaderValue::from_bytes(&swapped) {
+                    headers.insert(name, hv);
+                }
+            }
+        }
+    }
 }
 
 struct ReceiverFrameStream {
@@ -1996,5 +2090,48 @@ mod tests {
 
         proxy.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unmask_request_headers_swaps_llm_api_keys_for_own_host_only() {
+        use core_vault::{HostPattern, MethodPolicy, ScopedSecret};
+
+        let vault = Vault::from_secrets(vec![
+            ScopedSecret {
+                key: "OPENAI_API_KEY".into(),
+                phantom: "sk-proj-PHANTOM-112233445566".into(),
+                real_value: "sk-proj-real-openai-key-9988".to_string().into(),
+                allowed_hosts: vec![HostPattern("api.openai.com".into())],
+                allowed_methods: MethodPolicy::AllowAll,
+            },
+            ScopedSecret {
+                key: "STRIPE_KEY".into(),
+                phantom: "sk_live_PHANTOM_aabbccddeeff".into(),
+                real_value: "sk_live_real_stripe_secret_77".to_string().into(),
+                allowed_hosts: vec![HostPattern("api.stripe.com".into())],
+                allowed_methods: MethodPolicy::AllowAll,
+            },
+        ]);
+
+        let mut hdrs = hyper::HeaderMap::new();
+        hdrs.insert(
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-proj-PHANTOM-112233445566"),
+        );
+        hdrs.insert(
+            HeaderName::from_static("x-extra-token"),
+            HeaderValue::from_static("sk_live_PHANTOM_aabbccddeeff"),
+        );
+
+        unmask_request_headers(&vault, "api.openai.com", "POST", &mut hdrs);
+        assert_eq!(
+            hdrs.get(hyper::header::AUTHORIZATION).unwrap().to_str().unwrap(),
+            "Bearer sk-proj-real-openai-key-9988"
+        );
+        // Unrelated Stripe phantom must stay masked when sent to OpenAI.
+        assert_eq!(
+            hdrs.get("x-extra-token").unwrap().to_str().unwrap(),
+            "sk_live_PHANTOM_aabbccddeeff"
+        );
     }
 }

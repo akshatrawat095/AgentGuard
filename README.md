@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <sub>Live desktop capture from <a href="#self-test"><code>examples/demo</code></a> running the <code>v0.1.0</code> release binary — test every guard against <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
+  <sub>Live desktop capture from <a href="#self-test"><code>examples/demo</code></a> running AgentGuard — test every guard against <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
 </p>
 
 ---
@@ -182,7 +182,7 @@ flowchart LR
 
 ### Under the Hood
 
-1. **Scoped proxy without OS trust-store edits:** `agentguard run` launches your agent as a supervised child, starts a local HTTP/HTTPS/WebSocket proxy, and injects `~/.agentguard/ca/bundle.pem` via `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT`—merging existing corporate CAs while leaving `NO_PROXY` untouched so localhost databases and dev servers never hit the proxy. Local LLM runtimes (`OLLAMA_HOST`, loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) get dedicated loopback forwarders automatically.
+1. **Scoped proxy without OS trust-store edits:** `agentguard run` launches your agent as a supervised child, starts a local HTTP/HTTPS/WebSocket proxy, and injects `~/.agentguard/ca/bundle.pem` via `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `DENO_CERT`, `GIT_SSL_CAINFO` (plus OpenSSL backend on Windows), and `CARGO_HTTP_CAINFO`—merging existing corporate CAs while leaving `NO_PROXY` untouched so localhost databases and dev servers never hit the proxy. Local LLM runtimes (`OLLAMA_HOST`, loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) get dedicated loopback forwarders automatically.
 2. **Smart Guard policy, SSRF pinning & Toast HUD:** LLM hosts, major package registries, and read-only `GET`/`HEAD`/`OPTIONS` requests auto-pass. Mutating verbs (`DELETE`, `PUT`, `PATCH`), cloud infra writes, GraphQL mutations, and unapproved external calls pause mid-flight on the lazy-spawned Tauri Toast HUD over peer-PID verified IPC and ephemeral 256-bit UI tokens (with a `400 ms` accidental-keypress grace window). Single-resolve DNS IP pinning blocks cloud metadata IPs (`169.254.169.254`, `metadata.google.internal`, `100.100.100.200`) and private DNS rebinding; certificate-pinned binaries (`rustls`, etc.) downgrade on TLS alerts to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`).
 3. **Phantom `.env` vault & multi-encoding leak scan:** By default (`SafeEnvOnly`), secrets from `.env*` files are replaced only inside the wrapped child's environment (`envp`) with format-preserving `PHANTOM_` tokens (`sk_live_PHANTOM_...`), keeping concurrent local servers intact (use `--strict-env-mask` to mask untracked disk files too via a `ChaCha20-Poly1305` recovery journal). Outbound requests swap real values back strictly for allow-listed target hosts, scrub LLM payloads, and block raw, JSON-escaped, Base64, and URL-encoded secret leaks with explicit `403`.
 4. **Turn-coupled workspace + SQLite Online Backup rewind:** Zero-buffered SSE/NDJSON taps trigger incremental **BLAKE3 + zstd** file snapshots and **WAL-safe SQLite Online Backups** (`60 ms` synchronous cap, `50 MB` DB size cap) on baseline, mutating tool turns, and session end, with path/symlink confinement checks during `agentguard rollback` / `rewind`.
@@ -192,12 +192,12 @@ flowchart LR
 
 | Target | Integration | Capabilities Covered |
 | :--- | :--- | :--- |
-| **Claude Code / Codex / Gemini CLI** | `agentguard run -- <cli>` | HTTP/HTTPS pause HUD, Phantom `.env`, LLM turn tap, pre-tool snapshots |
+| **Claude Code / Codex / Gemini CLI** | `agentguard run -- <cli>` | HTTP/HTTPS pause HUD, ChatGPT/OAuth &amp; API-key unmasking, LLM turn tap, snapshots |
 | **Ollama / LM Studio / vLLM** | Automatic (`OLLAMA_HOST`, loopback base URLs) | Zero-buffer SSE + NDJSON turn tap, `.env` redaction, `NO_PROXY` kept intact |
-| **Node.js / Python / `curl` / Deno** | Scoped `bundle.pem` + `undici` shim | Zero OS trust-store changes; merges corporate CAs and `NO_PROXY` |
+| **Git / Cargo / Node / Python / `uv` / Deno** | Scoped `bundle.pem` + `undici` + `GIT_CONFIG` | Zero OS trust-store changes on Windows, macOS &amp; Linux; OpenSSL `curl` via `CURL_CA_BUNDLE` |
 | **Cursor / Antigravity IDE** | `agentguard mcp wrap` &amp; `hook install` | Stdio MCP `tools/list` schema-drift blocking + `PreToolUse` command guards |
 | **Rust `rustls` / Pinned SDKs** | Session `pinned_hosts` + `pinned_passthrough` | Auto-downgrades after pinning alert to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`) |
-| **Go / Static Binaries** | Optional `agentguard trust-ca` / `untrust-ca` | System Root store path for binaries ignoring `SSL_CERT_FILE` |
+| **Go / Windows `curl.exe` / Static Binaries** | Optional `agentguard trust-ca` / L4 fallback | System Root path for binaries ignoring `SSL_CERT_FILE` (or automatic L4 retry passthrough) |
 
 ### Hooks, MCP &amp; Diagnostics
 

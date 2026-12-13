@@ -379,7 +379,44 @@ pub fn build_injected_env(cfg: &LaunchConfig, shim_path: Option<&Path>) -> HashM
     env.insert("SSL_CERT_FILE".into(), effective_bundle.clone());
     env.insert("REQUESTS_CA_BUNDLE".into(), effective_bundle.clone());
     env.insert("CURL_CA_BUNDLE".into(), effective_bundle.clone());
-    env.insert("DENO_CERT".into(), effective_bundle);
+    env.insert("DENO_CERT".into(), effective_bundle.clone());
+    if env
+        .get("GIT_SSL_CAINFO")
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        env.insert("GIT_SSL_CAINFO".into(), effective_bundle.clone());
+    }
+    if env
+        .get("CARGO_HTTP_CAINFO")
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        env.insert("CARGO_HTTP_CAINFO".into(), effective_bundle.clone());
+    }
+    #[cfg(windows)]
+    {
+        if env
+            .get("CARGO_HTTP_CHECK_REVOKE")
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            env.insert("CARGO_HTTP_CHECK_REVOKE".into(), "false".into());
+        }
+        // Git for Windows defaults to Schannel in global gitconfig, ignoring CURL_CA_BUNDLE.
+        // Inject OpenSSL + bundle.pem via GIT_CONFIG_COUNT unless GIT_SSL_BACKEND is set.
+        if env
+            .get("GIT_SSL_BACKEND")
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            let base_idx = env
+                .get("GIT_CONFIG_COUNT")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            env.insert(format!("GIT_CONFIG_KEY_{base_idx}"), "http.sslBackend".into());
+            env.insert(format!("GIT_CONFIG_VALUE_{base_idx}"), "openssl".into());
+            env.insert(format!("GIT_CONFIG_KEY_{}", base_idx + 1), "http.sslCAInfo".into());
+            env.insert(format!("GIT_CONFIG_VALUE_{}", base_idx + 1), effective_bundle);
+            env.insert("GIT_CONFIG_COUNT".into(), (base_idx + 2).to_string());
+        }
+    }
 
     if let Some(shim) = shim_path {
         // Node's NODE_OPTIONS parser treats backslashes inside quotes as escapes, so force `/`.
@@ -565,12 +602,11 @@ fn build_platform_command(
     workdir: &Path,
     env: &HashMap<String, String>,
 ) -> Command {
-    // On Windows, CLIs like claude/codex/gemini are often npm .cmd/.bat shims.
+    // On Windows, CLIs like claude/codex/gemini/npx are often npm .cmd/.bat shims.
     #[cfg(windows)]
     let mut cmd = {
-        let resolved = resolve_windows_program(program);
-        let lower = resolved.to_ascii_lowercase();
-        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let resolved = core_store::resolve_windows_program(program);
+        if core_store::is_windows_batch_script(&resolved) {
             let mut c = Command::new("cmd.exe");
             c.arg("/C").arg(&resolved).args(args);
             c
@@ -588,30 +624,10 @@ fn build_platform_command(
         c
     };
 
-    cmd.current_dir(workdir);
+    cmd.current_dir(core_store::strip_windows_verbatim(workdir.to_path_buf()));
     cmd.env_clear();
     cmd.envs(env);
     cmd
-}
-
-#[cfg(windows)]
-fn resolve_windows_program(program: &str) -> String {
-    let p = Path::new(program);
-    if p.extension().is_some() || p.components().count() > 1 {
-        return program.to_string();
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        let exts = [".exe", ".cmd", ".bat"];
-        for dir in std::env::split_paths(&path_var) {
-            for ext in exts {
-                let candidate = dir.join(format!("{program}{ext}"));
-                if candidate.is_file() {
-                    return candidate.to_string_lossy().into_owned();
-                }
-            }
-        }
-    }
-    program.to_string()
 }
 
 fn terminate_handle(handle: SupervisedHandle) {
@@ -878,5 +894,7 @@ mod tests {
         );
         assert_eq!(env.get("OLLAMA_HOST").unwrap(), "http://127.0.0.1:49152");
         assert!(env.get("NO_PROXY").unwrap().contains("localhost,127.0.0.1,::1"));
+        assert_eq!(env.get("GIT_SSL_CAINFO").unwrap(), "root.pem");
+        assert_eq!(env.get("CARGO_HTTP_CAINFO").unwrap(), "root.pem");
     }
 }

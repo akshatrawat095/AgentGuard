@@ -108,7 +108,7 @@ pub struct SnapshotEngine {
 
 impl SnapshotEngine {
     pub fn open(workspace: PathBuf, session_id: String, store: Store) -> Result<Self> {
-        let workspace = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+        let workspace = core_store::canonicalize_clean(&workspace);
         let blobs_dir = core_store::blobs_dir();
         std::fs::create_dir_all(&blobs_dir)?;
 
@@ -188,12 +188,12 @@ impl SnapshotEngine {
                 set.insert(p);
             }
             for target in explicit_targets {
-                let abs = if target.is_absolute() {
+                let raw = if target.is_absolute() {
                     target.clone()
                 } else {
                     self.workspace.join(target)
                 };
-                set.insert(abs);
+                set.insert(core_store::strip_windows_verbatim(raw));
             }
             set.into_iter().collect()
         };
@@ -416,7 +416,7 @@ pub fn rollback_to_checkpoint(
     checkpoint_id: i64,
 ) -> Result<RollbackReport> {
     let started = Instant::now();
-    let workspace = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let workspace = core_store::canonicalize_clean(workspace);
     let target_cp = store.get_checkpoint(checkpoint_id)?;
     let target_manifest: WorkspaceManifest = serde_json::from_str(&target_cp.manifest_json)?;
 
@@ -463,7 +463,7 @@ pub fn rollback_to_checkpoint(
         let rel = rel_string(&workspace, &abs);
         if !target_manifest.files.contains_key(&rel) {
             if ensure_safe_workspace_target(&workspace, &abs).is_ok() {
-                if std::fs::remove_file(&abs).is_ok() {
+                if remove_workspace_file(&abs) {
                     deleted += 1;
                     if is_sqlite_db(&abs) {
                         remove_sqlite_sidecars(&abs);
@@ -523,8 +523,9 @@ fn start_watcher(
                 return;
             }
             for p in ev.paths {
-                if !has_ignored_component(&p, &ws) {
-                    dirty_paths.insert(p);
+                let norm = core_store::strip_windows_verbatim(p);
+                if !has_ignored_component(&norm, &ws) {
+                    dirty_paths.insert(norm);
                 }
             }
         }
@@ -821,6 +822,16 @@ fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn remove_workspace_file(abs: &Path) -> bool {
+    if let Ok(mut perms) = std::fs::symlink_metadata(abs).map(|m| m.permissions()) {
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(abs, perms);
+        }
+    }
+    std::fs::remove_file(abs).is_ok()
 }
 
 fn write_restored_file(workspace: &Path, abs: &Path, data: &[u8], readonly: bool) -> Result<()> {

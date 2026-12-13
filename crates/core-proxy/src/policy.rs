@@ -7,7 +7,9 @@ use serde_json::json;
 const LLM_HOSTS: &[&str] = &[
     "api.anthropic.com",
     "api.openai.com",
+    "chatgpt.com",
     "generativelanguage.googleapis.com",
+    "cloudcode-pa.googleapis.com",
 ];
 
 const PACKAGE_REGISTRIES: &[&str] = &[
@@ -181,8 +183,17 @@ impl PolicyEngine {
             };
         }
 
-        // 1. Learned per-host rules take immediate precedence (except raw secret leaks to untrusted hosts).
-        if let Some(leak_key) = url_or_headers_leak.or(body_leak) {
+        // 1. Always block secret leaks in URL queries or unapproved headers, even toward LLM hosts.
+        // LLM request bodies (`body_leak`) pass to `redact_for_llm` only for LLM providers.
+        if let Some(leak_key) = url_or_headers_leak {
+            return PolicyVerdict::HardBlock {
+                status: 403,
+                reason: format!(
+                    "Blocked outbound secret leak ({leak_key}) in URL/headers to {bare_host}."
+                ),
+            };
+        }
+        if let Some(leak_key) = body_leak {
             if !is_llm {
                 return PolicyVerdict::HardBlock {
                     status: 403,
@@ -193,11 +204,15 @@ impl PolicyEngine {
             }
         }
 
+        let is_git_read = method_upper == "POST"
+            && matches_any_host(&bare_host, CODE_HOSTS)
+            && is_git_upload_pack_path(path);
+
         if let Ok(Some(rule)) = self.store.lookup_host_rule(&bare_host, &method_upper) {
             match rule {
                 RuleAction::Allow => return PolicyVerdict::AutoPass,
                 RuleAction::AllowReadOnly => {
-                    if is_read {
+                    if is_read || is_git_read {
                         return PolicyVerdict::AutoPass;
                     }
                     return PolicyVerdict::Prompt {
@@ -215,13 +230,14 @@ impl PolicyEngine {
             }
         }
 
-        // 2. Auto-Pass Tier: LLM providers, package registries, GitHub/GitLab GET/HEAD, loopback (except DELETE).
+        // 2. Auto-Pass Tier: LLM providers, package registries, GitHub/GitLab GET/HEAD & git-upload-pack, loopback (except DELETE).
         if is_llm || (is_loopback(&bare_host) && method_upper != "DELETE") {
             return PolicyVerdict::AutoPass;
         }
-        if is_read
+        if (is_read
             && (matches_any_host(&bare_host, PACKAGE_REGISTRIES)
-                || matches_any_host(&bare_host, CODE_HOSTS))
+                || matches_any_host(&bare_host, CODE_HOSTS)))
+            || is_git_read
         {
             return PolicyVerdict::AutoPass;
         }
@@ -258,6 +274,13 @@ impl PolicyEngine {
                 return PolicyVerdict::Prompt {
                     reason: format!("GraphQL mutation against https://{bare_host}{path}"),
                 };
+            }
+            // Read-only GraphQL queries against trusted code hosts (e.g. api.github.com/graphql) auto-pass.
+            if method_upper == "POST"
+                && matches_any_host(&bare_host, CODE_HOSTS)
+                && is_read_only_graphql_query(path, txt)
+            {
+                return PolicyVerdict::AutoPass;
             }
         }
 
@@ -312,6 +335,26 @@ pub fn is_ssrf_metadata_host(host: &str) -> bool {
             | "100.100.100.200"
             | "fd00:ec2::254"
     ) || h.starts_with("169.254.")
+}
+
+fn is_git_upload_pack_path(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    clean.ends_with("/git-upload-pack")
+}
+
+fn is_read_only_graphql_query(path: &str, body_text: &str) -> bool {
+    let clean_path = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    if !clean_path.ends_with("/graphql") {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body_text) else {
+        return false;
+    };
+    let Some(q) = val.get("query").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let trimmed = q.trim_start();
+    !trimmed.is_empty() && !q.to_ascii_lowercase().contains("mutation")
 }
 
 fn is_loopback(host: &str) -> bool {
@@ -406,6 +449,49 @@ mod tests {
             pol.evaluate_connect("pinned.example", 443, true),
             PolicyVerdict::Prompt { .. }
         ));
+
+        // Codex ChatGPT OAuth and Gemini OAuth hosts auto-pass (with body redaction).
+        assert_eq!(
+            pol.evaluate("POST", "chatgpt.com", "/backend-api/codex/responses", None, None, false, None),
+            PolicyVerdict::AutoPass
+        );
+        assert_eq!(
+            pol.evaluate("POST", "cloudcode-pa.googleapis.com", "/v1internal:streamGenerateContent", None, None, false, None),
+            PolicyVerdict::AutoPass
+        );
+
+        // Git Smart HTTP upload-pack fetches are read-only while pushes stay prompted.
+        assert_eq!(
+            pol.evaluate("POST", "github.com", "/openai/plugins.git/git-upload-pack", None, None, false, None),
+            PolicyVerdict::AutoPass
+        );
+        assert!(matches!(
+            pol.evaluate("POST", "github.com", "/openai/plugins.git/git-receive-pack", None, None, false, None),
+            PolicyVerdict::Prompt { .. }
+        ));
+
+        // Read-only GraphQL queries on api.github.com auto-pass; mutations still prompt;
+        // URL/header secret smuggling is blocked even toward LLM hosts.
+        assert_eq!(
+            pol.evaluate(
+                "POST",
+                "api.github.com",
+                "/graphql",
+                None,
+                None,
+                false,
+                Some(r#"{"query":"query { viewer { login } }"}"#)
+            ),
+            PolicyVerdict::AutoPass
+        );
+        assert!(matches!(
+            pol.evaluate("GET", "api.openai.com", "/v1/models?exfil=bad", Some("STRIPE_KEY"), None, false, None),
+            PolicyVerdict::HardBlock { .. }
+        ));
+        assert_eq!(
+            pol.evaluate("POST", "api.openai.com", "/v1/chat/completions", None, Some("STRIPE_KEY"), false, None),
+            PolicyVerdict::AutoPass
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

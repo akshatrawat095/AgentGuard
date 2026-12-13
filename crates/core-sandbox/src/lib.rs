@@ -242,8 +242,8 @@ mod win_impl {
 
         let cmdline = build_windows_cmdline(program, args);
         let mut cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
-        let dir_w: Vec<u16> = policy
-            .workspace
+        let clean_workspace = strip_windows_verbatim_path(&policy.workspace);
+        let dir_w: Vec<u16> = clean_workspace
             .to_string_lossy()
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -404,8 +404,20 @@ mod win_impl {
         program.to_string()
     }
 
+    fn strip_windows_verbatim_path(path: &Path) -> std::path::PathBuf {
+        if let Some(s) = path.to_str() {
+            if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+                return std::path::PathBuf::from(format!(r"\\{unc_rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return std::path::PathBuf::from(rest);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn quote_win_arg(arg: &str) -> String {
-        if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
             return arg.to_string();
         }
         let mut out = String::from("\"");

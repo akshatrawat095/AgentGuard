@@ -569,6 +569,7 @@ fn apply_strict_file_mask(
         .collect();
 
     let mut backups = Vec::new();
+    let mut pending_writes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let entries = std::fs::read_dir(workspace)?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -599,21 +600,15 @@ fn apply_strict_file_mask(
         }
 
         if !masked_entries.is_empty() {
-            backups.push(MaskedFileBackup {
-                path: path.clone(),
-                entries: masked_entries,
-            });
             let mut joined = new_lines.join("\n");
             if content.ends_with('\n') {
                 joined.push('\n');
             }
-            // Save encrypted journal & fsync before modifying the workspace file.
-            let journal = RecoveryJournal {
-                session_id: session_id.to_string(),
-                workspace: workspace.to_path_buf(),
-                files: Vec::new(),
-            };
-            let _ = journal;
+            pending_writes.push((path.clone(), joined.into_bytes()));
+            backups.push(MaskedFileBackup {
+                path: path.clone(),
+                entries: masked_entries,
+            });
         }
     }
 
@@ -635,21 +630,8 @@ fn apply_strict_file_mask(
     }
     write_atomic(&rec_path, &encrypted)?;
 
-    for b in &journal.files {
-        let content = std::fs::read_to_string(&b.path)?;
-        let mut new_lines = Vec::new();
-        for line in content.lines() {
-            if let Some((replaced, _, _, _)) = replace_line_secret(line, &map) {
-                new_lines.push(replaced);
-            } else {
-                new_lines.push(line.to_string());
-            }
-        }
-        let mut joined = new_lines.join("\n");
-        if content.ends_with('\n') {
-            joined.push('\n');
-        }
-        write_atomic(&b.path, joined.as_bytes())?;
+    for (path, bytes) in pending_writes {
+        write_atomic(&path, &bytes)?;
     }
 
     Ok(())
@@ -774,7 +756,7 @@ fn decrypt(master: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = PathBuf::from(format!("{}.agtmp", path.display()));
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -784,6 +766,14 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     f.sync_all()?;
     drop(f);
     let _ = File::open(path.parent().unwrap_or(Path::new("."))).and_then(|d| d.sync_all());
+    if path.exists() {
+        if let Ok(mut perms) = std::fs::metadata(path).map(|m| m.permissions()) {
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+    }
     std::fs::rename(tmp, path)?;
     Ok(())
 }

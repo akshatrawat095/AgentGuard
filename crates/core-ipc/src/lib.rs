@@ -251,6 +251,27 @@ pub fn default_ipc_endpoint() -> String {
     }
 }
 
+/// Session-scoped IPC endpoint so concurrent `agentguard run` instances and `tray`/`daemon`
+/// never collide on `default_ipc_endpoint()` or steal each other's approvals.
+pub fn session_ipc_endpoint(session_id: &str) -> String {
+    let short: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(12)
+        .collect();
+    #[cfg(windows)]
+    {
+        format!("{}-{short}", default_ipc_endpoint())
+    }
+    #[cfg(not(windows))]
+    {
+        core_store::runtime_dir()
+            .join(format!("ipc-{short}.sock"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 #[cfg(windows)]
 fn fnv1a_hex(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -699,6 +720,13 @@ async fn start_platform_server(
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
     if path.exists() {
+        // Refuse to unlink a socket actively served by another running session or daemon.
+        if tokio::net::UnixStream::connect(&path).await.is_ok() {
+            return Err(IpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!("IPC socket already active at {}", path.display()),
+            )));
+        }
         let _ = std::fs::remove_file(&path);
     }
     let listener = UnixListener::bind(&path)?;
@@ -1189,5 +1217,13 @@ mod tests {
             &serde_json::json!({"AbsolutePath": r"E:\portfolio\.env.example"}),
         );
         assert!(ok_env_example);
+    }
+
+    #[test]
+    fn session_ipc_endpoint_is_distinct_from_default() {
+        let def = default_ipc_endpoint();
+        let sess = session_ipc_endpoint("71c12b24-2319-46cf");
+        assert_ne!(def, sess);
+        assert!(sess.contains("71c12b24-231"));
     }
 }
