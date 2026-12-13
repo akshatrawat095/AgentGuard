@@ -67,6 +67,12 @@ Running coding agents with shell access leaves three real gaps that terminal pro
   </tr>
 </table>
 
+| Approach | What it misses | What AgentGuard adds |
+| :--- | :--- | :--- |
+| **Built-in agent prompts** | Run inside the agent; miss `.env` reads and outbound HTTP calls inside subprocesses or scripts | Intercepts child HTTP/HTTPS traffic and secrets externally with `403` / mid-flight HUD pauses |
+| **Docker / Devcontainers** | Still hand real secrets to code inside the container; no mid-flight verb pause or SQLite turn rewind | Injects `PHANTOM_` tokens instead of raw secrets and rewinds files + WAL SQLite per turn |
+| **Plain `git` commits** | Tracks committed source only, not mixed uncommitted edits, untracked files, or SQLite rows | Captures incremental workspace + WAL-safe SQLite Online Backups automatically |
+
 <h2 id="install">Install</h2>
 
 Prebuilt archives ship for **Windows (`x86_64`, `ARM64`)**, **macOS (`Apple Silicon`)**, and **Linux (`x86_64`)**:
@@ -81,6 +87,17 @@ irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/ins
 curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh | sh
 ```
 
+<details>
+<summary>Verify release checksums &amp; GitHub build provenance</summary>
+
+Every tagged release ships with `SHA256SUMS.txt` and GitHub Actions build attestations:
+
+```sh
+gh attestation verify agentguard-linux-x86_64.tar.gz --owner akshatrawat095
+```
+
+</details>
+
 ## Quickstart
 
 Wrap any CLI agent or script. AgentGuard generates a scoped CA bundle (`~/.agentguard/ca/bundle.pem`) and injects `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` automatically, preserving existing corporate CAs and `NO_PROXY` rules without touching your system Root store.
@@ -92,8 +109,15 @@ agentguard run -- codex
 agentguard run -- gemini
 agentguard run -- python my_agent.py
 
-# Native OS sandbox (Job Object / Landlock / Seatbelt) + terminal prompts
+# Optional: mask untracked .env* files on disk too, or add OS sandbox + terminal prompts
+agentguard run --strict-env-mask -- claude
 agentguard run --sandbox --interactive --no-ui -- node script.js
+
+# Manage persistent host rules and inspect session state
+agentguard rules allow api.stripe.com
+agentguard rules allow-readonly api.github.com
+agentguard rules block pastebin.com
+agentguard status
 
 # Rewind files + SQLite state or open the Flight Recorder Console
 agentguard checkpoints
@@ -143,15 +167,15 @@ agentguard run -- python run_demo.py
 
 ```mermaid
 flowchart LR
-  CLI["agentguard run -- agent"] --> SUP["core-supervisor: PHANTOM_ .env + bundle.pem"]
+  CLI["agentguard run -- agent"] --> SUP["Supervisor · PHANTOM_ .env + bundle.pem"]
   SUP --> CHILD["Wrapped Agent Process"]
-  CHILD -->|"HTTPS / WS"| PROXY["core-proxy: Policy + Leak Scan + L4 Fallback"]
-  CHILD -->|"Loopback LLM"| REV["Reverse Proxy: Redact + SSE/NDJSON Tap"]
-  PROXY -->|"Mutating Verb"| HUD["Toast HUD / Stdin"]
-  REV -->|"Tool Terminator"| SNAP["core-snapshot: BLAKE3+zstd + SQLite"]
-  PROXY --> STORE["core-store: SQLite WAL"]
+  CHILD -->|"HTTPS / WS"| PROXY["Guard Proxy · Policy + Leak Scan + L4 Fallback"]
+  CHILD -->|"Loopback LLM"| REV["Local LLM Proxy · Redact + SSE/NDJSON Tap"]
+  PROXY -->|"Mutating Verb"| HUD["Toast HUD / Terminal Prompt"]
+  REV -->|"Tool Terminator"| SNAP["Snapshotter · BLAKE3 + zstd + SQLite"]
+  PROXY --> STORE["Flight Recorder · SQLite WAL"]
   SNAP --> STORE
-  STORE --> UI["Mission Control: Timeline + Rewind"]
+  STORE --> UI["Firewall Console · Timeline + Rewind"]
 ```
 
 <h2 id="compatibility">Agent &amp; Runtime Support</h2>
@@ -239,7 +263,7 @@ cargo build --release --workspace
 - **Not a VM:** `--sandbox` uses native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt). An intentionally adversarial binary ignoring `HTTP_PROXY` over raw sockets on unblocked ports is outside `v0.1` scope; keep normal `git` commits alongside AgentGuard.
 - **Pinned-TLS trade-off:** Certificate-pinned binaries stay protected against blocked or unapproved domains at `CONNECT` time (`TlsPinnedL4Fallback`), but HTTP verbs and bodies inside L4 passthrough tunnels are opaque.
 - **GUI IDE edits vs wrapped CLI runs:** `agentguard run` supervises CLI processes directly. Standalone saves inside GUI editors (Cursor, VS Code, Antigravity IDE) rely on `agentguard mcp wrap` and `agentguard hook install`.
-- **Unsigned preview binaries:** `v0.1` release builds are unsigned (`SHA256SUMS.txt` and GitHub build provenance attestations included: `gh attestation verify <archive> --owner akshatrawat095`).
+- **Unsigned preview binaries:** `v0.1` release builds are not OS code-signed yet; verify `SHA256SUMS.txt` or GitHub build provenance via the [Install](#install) section.
 
 See [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) for exact `v0.1.0` guarantees and security reporting.
 
