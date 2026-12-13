@@ -24,7 +24,7 @@ use core_supervisor::{
 use core_vault::{IsolationMode, Vault, recover_pending_sessions, restore_session_files};
 
 #[derive(Parser)]
-#[command(name = "agentguard", version, about = "Local runtime firewall & flight recorder for coding agents")]
+#[command(name = "agentguard", version, about = "Local runtime guardrail, phantom .env vault & instant rewind for coding agents")]
 struct Cli {
     #[command(subcommand)]
     cmd: Commands,
@@ -65,7 +65,11 @@ enum Commands {
     /// Remove the AgentGuard Local Root CA from the OS trust store.
     UntrustCa,
     /// Rewind workspace disk state to a turn or checkpoint ID.
+    #[command(visible_alias = "rewind")]
     Rollback {
+        /// Checkpoint ID shorthand (equivalent to --checkpoint <ID>).
+        #[arg(value_name = "CHECKPOINT_ID", conflicts_with_all = ["turn", "checkpoint"])]
+        id: Option<i64>,
         #[arg(long)]
         turn: Option<i64>,
         #[arg(long)]
@@ -152,10 +156,10 @@ enum HookFormat {
     Claude,
 }
 
-#[derive(Clone, Debug, clap::ValueEnum)]
+#[derive(Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum HookTarget {
-    Antigravity,
     Claude,
+    Antigravity,
 }
 
 #[derive(Subcommand)]
@@ -168,9 +172,9 @@ enum HookCommands {
         #[arg(long, value_enum, default_value_t = HookFormat::Auto)]
         format: HookFormat,
     },
-    /// Install a PreToolUse hook config into `.agents/hooks.json` or `.claude/settings.local.json`.
+    /// Install a PreToolUse hook config into `.claude/settings.local.json` or `.agents/hooks.json`.
     Install {
-        #[arg(long, value_enum, default_value_t = HookTarget::Antigravity)]
+        #[arg(long, value_enum, default_value_t = HookTarget::Claude)]
         target: HookTarget,
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -261,10 +265,11 @@ fn main() -> Result<()> {
         Commands::TrustCa { print_path } => cmd_trust_ca(print_path),
         Commands::UntrustCa => cmd_untrust_ca(),
         Commands::Rollback {
+            id,
             turn,
             checkpoint,
             workspace,
-        } => cmd_rollback(turn, checkpoint, workspace),
+        } => cmd_rollback(turn, checkpoint.or(id), workspace),
         Commands::Checkpoints {
             session,
             limit,
@@ -600,7 +605,7 @@ fn cmd_rollback(turn: Option<i64>, checkpoint: Option<i64>, workspace: Option<Pa
     } else if let Some(turn_id) = turn {
         rollback_to_turn(&store, &ws, turn_id)?
     } else {
-        bail!("specify either --turn <ID> or --checkpoint <ID>");
+        bail!("specify a checkpoint ID (`agentguard rollback 1`), `--checkpoint <ID>`, or `--turn <ID>`");
     };
     println!(
         "Rolled back in {} ms (restored {}, deleted {}; pre-rollback safety checkpoint={})",
@@ -1285,4 +1290,44 @@ fn cmd_ui(session: Option<String>) -> Result<()> {
     let mut child = spawn_ui_process(&ui_bin, &args, "")?;
     let _ = child.wait();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_supports_rewind_alias_positional_id_and_claude_default_hook() {
+        let cli = Cli::try_parse_from(["agentguard", "rewind", "42"]).unwrap();
+        match cli.cmd {
+            Commands::Rollback {
+                id,
+                turn,
+                checkpoint,
+                ..
+            } => {
+                assert_eq!(id, Some(42));
+                assert_eq!(turn, None);
+                assert_eq!(checkpoint, None);
+            }
+            _ => panic!("expected Rollback command"),
+        }
+
+        let cli_flag = Cli::try_parse_from(["agentguard", "rollback", "--checkpoint", "7"]).unwrap();
+        match cli_flag.cmd {
+            Commands::Rollback { checkpoint, id, .. } => {
+                assert_eq!(checkpoint, Some(7));
+                assert_eq!(id, None);
+            }
+            _ => panic!("expected Rollback command"),
+        }
+
+        let cli_hook = Cli::try_parse_from(["agentguard", "hook", "install"]).unwrap();
+        match cli_hook.cmd {
+            Commands::Hook {
+                sub: HookCommands::Install { target, .. },
+            } => assert_eq!(target, HookTarget::Claude),
+            _ => panic!("expected Hook Install command"),
+        }
+    }
 }

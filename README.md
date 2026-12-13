@@ -106,7 +106,7 @@ agentguard run --sandbox --interactive --no-ui -- node script.js
 
 # Rewind files + SQLite state or open the Flight Recorder Console
 agentguard checkpoints
-agentguard rollback --checkpoint 1
+agentguard rollback 1               # or: agentguard rewind 1
 agentguard ui
 ```
 
