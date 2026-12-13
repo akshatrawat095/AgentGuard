@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+- **WebSocket Extension Negotiation & TLS `close_notify` (`core-proxy`):** Stripped `Sec-WebSocket-Extensions` (such as `permessage-deflate`) across WebSocket upgrades so clients like OpenAI Codex do not emit compressed `RSV1` frames through `tokio-tungstenite`, logged `WS` entries (`101` / upstream errors) in `flight_recorder.db`, forwarded non-101 upstream HTTP responses intact, and flushed `AsyncWriteExt::shutdown()` on both upgraded WebSocket streams so `tokio-rustls` emits TLS `close_notify` cleanly without triggering client `UnexpectedEof` HTTP fallbacks.
+- **Accurate WebSocket & JSON LLM Turn Grouping (`core-proxy`):** Grouped streamed LLM WebSocket events through a single per-response `SseTurnTap` (preserving pre-tool snapshots on `response.output_item.*` and preventing one turn row per token delta), and stopped creating empty turns on `GET` config/plugin calls or non-completion JSON telemetry `POST` responses.
+- **Spawn-Failure & Close-Signal Session Cleanup (`app-cli`):** Added `SessionCleanupGuard` plus Windows `CTRL_BREAK`/`CTRL_CLOSE` and Unix `SIGTERM`/`SIGHUP` handling in `agentguard run` so failed child launches (`program not found`) and closed terminal windows still restore `.env`, tear down IPC/proxy servers, and mark sessions `error` instead of leaving `active` rows behind, and truncated long agent names cleanly in `agentguard status`.
+
 ## [0.1.1] - 2026-12-13
 
 ### Fixed

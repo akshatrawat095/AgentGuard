@@ -122,7 +122,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "app-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "core-ipc",
  "core-snapshot",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "core-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "core-snapshot",
  "core-store",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "core-mcp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "core-store",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "core-proxy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "core-sandbox"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "core-snapshot"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "core-store",
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "core-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rusqlite",
  "serde",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "core-supervisor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "core-sandbox",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "core-vault"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",

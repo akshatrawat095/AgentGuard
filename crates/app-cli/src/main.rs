@@ -325,6 +325,7 @@ async fn cmd_run(
     let args = command[1..].to_vec();
 
     let session_id = store.start_session(&program, &ws)?;
+    let mut session_guard = SessionCleanupGuard::new(store.clone(), session_id.clone());
     let mode = if strict_env_mask {
         IsolationMode::StrictFileMask
     } else {
@@ -534,10 +535,25 @@ async fn cmd_run(
         sandbox,
     );
 
-    let mut child = if sandbox {
-        spawn_contained_supervised_with_ports(&tracker, &session_id, &launch_cfg, &local_llm_ports)?
+    let mut ipc_srv = ipc_srv;
+    let spawn_res = if sandbox {
+        spawn_contained_supervised_with_ports(&tracker, &session_id, &launch_cfg, &local_llm_ports)
     } else {
-        spawn_supervised(&tracker, &session_id, &launch_cfg)?
+        spawn_supervised(&tracker, &session_id, &launch_cfg)
+    };
+    let mut child = match spawn_res {
+        Ok(c) => c,
+        Err(err) => {
+            ev_task.abort();
+            if let Some(mut srv) = ipc_srv.take() {
+                srv.shutdown();
+            }
+            proxy.shutdown();
+            let _ = restore_session_files(&session_id);
+            let _ = store.end_session(&session_id, "error");
+            session_guard.disarm();
+            return Err(err.into());
+        }
     };
 
     let exit_code = tokio::select! {
@@ -547,14 +563,13 @@ async fn cmd_run(
                 Err(_) => 1,
             }
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = wait_for_interrupt() => {
             eprintln!("\n{} interrupt received; terminating process tree...", pal.crimson_bold("◧ agentguard"));
             child.kill_tree();
             130
         }
     };
 
-    let mut ipc_srv = ipc_srv;
     ev_task.abort();
     if let Ok(mut guard) = ui_toast_child.lock() {
         if let Some(mut ui) = guard.take() {
@@ -570,6 +585,7 @@ async fn cmd_run(
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
     let _ = snapshot.checkpoint_if_changed(None, "session_end", &[]);
     let _ = store.end_session(&session_id, if exit_code == 0 { "exited" } else { "error" });
+    session_guard.disarm();
 
     let http_count = store.count_http_calls(&session_id).unwrap_or(0);
     let end_tag = if exit_code == 0 {
@@ -1069,12 +1085,13 @@ fn cmd_status(json: bool) -> Result<()> {
         println!(
             "  {} {} {} {}",
             pal.cocoa(&format!("{:<10}", "SESSION")),
-            pal.cocoa(&format!("{:<10}", "AGENT")),
+            pal.cocoa(&format!("{:<16}", "AGENT")),
             pal.cocoa(&format!("{:<11}", "STATUS")),
             pal.cocoa("WORKSPACE")
         );
         for s in sessions {
             let sid = &s.id[..8.min(s.id.len())];
+            let agent_disp = truncate_column(&s.agent, 15);
             let status_txt = format_session_status(&s.status);
             let padded_status = format!("{status_txt:<11}");
             let styled_status = match s.status.as_str() {
@@ -1083,9 +1100,9 @@ fn cmd_status(json: bool) -> Result<()> {
                 _ => padded_status,
             };
             println!(
-                "  {:<10} {:<10} {} {}",
+                "  {:<10} {:<16} {} {}",
                 sid,
-                s.agent,
+                agent_disp,
                 styled_status,
                 clean_path_str(&s.workspace)
             );
@@ -1332,6 +1349,97 @@ fn print_run_startup_banner(
     );
     eprintln!("{}  {}", mark[0], line1);
     eprintln!("{}  {}", mark[1], line2);
+}
+
+struct SessionCleanupGuard {
+    store: Store,
+    session_id: String,
+    finalized: bool,
+}
+
+impl SessionCleanupGuard {
+    fn new(store: Store, session_id: String) -> Self {
+        Self {
+            store,
+            session_id,
+            finalized: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.finalized = true;
+    }
+}
+
+impl Drop for SessionCleanupGuard {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let _ = restore_session_files(&self.session_id);
+            let _ = self.store.end_session(&self.session_id, "error");
+        }
+    }
+}
+
+async fn wait_for_interrupt() {
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let mut brk = windows::ctrl_break().ok();
+        let mut cls = windows::ctrl_close().ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match brk.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match cls.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(s) => { let _ = s.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn truncate_column(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn clean_path_str(raw: &str) -> &str {

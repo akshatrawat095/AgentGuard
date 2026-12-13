@@ -38,7 +38,10 @@ use uuid::Uuid;
 
 use crate::ca::CaAuthority;
 use crate::decompress::{Decompressed, MAX_INSPECT_BYTES, decode_bounded};
-use crate::llm_tap::{SseTurnTap, TurnEvent, provider_from_host, tap_json_turn_payload};
+use crate::llm_tap::{
+    SseTurnTap, TurnEvent, looks_like_llm_completion_json, provider_from_host,
+    tap_json_turn_payload,
+};
 use crate::policy::{PolicyEngine, PolicyVerdict, mock_403_body, strip_port};
 
 type DynBody = BoxBody<Bytes, std::io::Error>;
@@ -214,10 +217,46 @@ impl ProxyServer {
         ca: Arc<CaAuthority>,
         kill_trigger: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     ) -> std::io::Result<Self> {
+        Self::start_inner(bind_addr, session_id, store, vault, snapshot, ca, kill_trigger, None).await
+    }
+
+    #[cfg(test)]
+    async fn start_with_upstream_tls(
+        bind_addr: SocketAddr,
+        session_id: String,
+        store: Store,
+        vault: Arc<Vault>,
+        snapshot: Option<Arc<SnapshotEngine>>,
+        ca: Arc<CaAuthority>,
+        upstream_tls: Arc<rustls::ClientConfig>,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(
+            bind_addr,
+            session_id,
+            store,
+            vault,
+            snapshot,
+            ca,
+            None,
+            Some(upstream_tls),
+        )
+        .await
+    }
+
+    async fn start_inner(
+        bind_addr: SocketAddr,
+        session_id: String,
+        store: Store,
+        vault: Arc<Vault>,
+        snapshot: Option<Arc<SnapshotEngine>>,
+        ca: Arc<CaAuthority>,
+        kill_trigger: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+        custom_upstream_tls: Option<Arc<rustls::ClientConfig>>,
+    ) -> std::io::Result<Self> {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
 
-        let upstream_tls = build_upstream_tls_config();
+        let upstream_tls = custom_upstream_tls.unwrap_or_else(build_upstream_tls_config);
         let mut http = HttpConnector::new_with_resolver(PinnedSsrfResolver::new(store.clone()));
         http.enforce_http(false);
         let https = HttpsConnectorBuilder::new()
@@ -1075,28 +1114,30 @@ async fn forward_http_request(
     }
 
     // Non-streaming JSON LLM response tap or Streamable HTTP MCP tools/list inspection.
-    if is_llm && content_type.contains("application/json") {
-        let turn_seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let turn_id = ctx
-            .store
-            .start_turn(&ctx.session_id, turn_seq, provider)
-            .unwrap_or(0);
+    if is_llm && method == "POST" && content_type.contains("application/json") {
         let (resp_parts, resp_body) = upstream_resp.into_parts();
         let bytes = resp_body
             .collect()
             .await
             .map(|c| c.to_bytes())
             .unwrap_or_default();
-        tap_json_turn_payload(
-            turn_id,
-            turn_seq,
-            provider,
-            &ctx.session_id,
-            &ctx.store,
-            ctx.snapshot.as_ref(),
-            &ctx.turn_events,
-            &bytes,
-        );
+        if looks_like_llm_completion_json(&bytes) {
+            let turn_seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let turn_id = ctx
+                .store
+                .start_turn(&ctx.session_id, turn_seq, provider)
+                .unwrap_or(0);
+            tap_json_turn_payload(
+                turn_id,
+                turn_seq,
+                provider,
+                &ctx.session_id,
+                &ctx.store,
+                ctx.snapshot.as_ref(),
+                &ctx.turn_events,
+                &bytes,
+            );
+        }
         return Response::from_parts(resp_parts, full_body(bytes));
     }
 
@@ -1246,6 +1287,11 @@ async fn handle_websocket_upgrade(
         Err(e) => return bad_gateway(&format!("ws connect failed: {e}")),
     };
 
+    // Strip extensions such as permessage-deflate since tokio-tungstenite forwards raw frames
+    // without RFC 7692 decompression; advertising it causes clients (e.g. Codex CLI) to emit
+    // RSV1-compressed frames that abort the bridge without a TLS close_notify.
+    ws_headers.remove(HeaderName::from_static("sec-websocket-extensions"));
+
     let mut ws_req = hyper::Request::builder()
         .method("GET")
         .uri(&ws_url);
@@ -1266,15 +1312,79 @@ async fn handle_websocket_upgrade(
             Ok(s) => s,
             Err(e) => return bad_gateway(&format!("ws tls failed: {e}")),
         };
-        let Ok((up_ws, up_resp)) = tokio_tungstenite::client_async(built_req, tls).await else {
-            return bad_gateway("upstream ws handshake failed");
-        };
-        spawn_ws_bridge(req, up_ws, up_resp, ctx, bare_host.to_string())
+        complete_ws_handshake(req, built_req, tls, ctx, bare_host, path, &ws_url).await
     } else {
-        let Ok((up_ws, up_resp)) = tokio_tungstenite::client_async(built_req, tcp).await else {
-            return bad_gateway("upstream ws handshake failed");
-        };
-        spawn_ws_bridge(req, up_ws, up_resp, ctx, bare_host.to_string())
+        complete_ws_handshake(req, built_req, tcp, ctx, bare_host, path, &ws_url).await
+    }
+}
+
+async fn complete_ws_handshake<S>(
+    req: Request<Incoming>,
+    built_req: hyper::Request<()>,
+    stream: S,
+    ctx: ProxyContext,
+    bare_host: &str,
+    path: &str,
+    ws_url: &str,
+) -> Response<DynBody>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match tokio_tungstenite::client_async(built_req, stream).await {
+        Ok((up_ws, up_resp)) => {
+            let _ = ctx.store.log_http_call(&HttpCallRecord {
+                session_id: ctx.session_id.clone(),
+                turn_id: None,
+                method: "WS".into(),
+                host: bare_host.into(),
+                path: path.into(),
+                status: Some(up_resp.status().as_u16()),
+                decision: "allow".into(),
+                secret_hits: 0,
+                body_preview: None,
+            });
+            spawn_ws_bridge(req, up_ws, up_resp, ctx, bare_host.to_string())
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(err_resp)) => {
+            let err_resp = *err_resp;
+            let status = err_resp.status();
+            let _ = ctx.store.log_http_call(&HttpCallRecord {
+                session_id: ctx.session_id.clone(),
+                turn_id: None,
+                method: "WS".into(),
+                host: bare_host.into(),
+                path: path.into(),
+                status: Some(status.as_u16()),
+                decision: "allow".into(),
+                secret_hits: 0,
+                body_preview: None,
+            });
+            let mut builder = Response::builder().status(status);
+            for (k, v) in err_resp.headers() {
+                if !k.as_str().eq_ignore_ascii_case("transfer-encoding") {
+                    builder = builder.header(k, v);
+                }
+            }
+            let body = err_resp.into_body().unwrap_or_default();
+            builder
+                .body(full_body(body))
+                .unwrap_or_else(|_| bad_gateway("upstream ws error"))
+        }
+        Err(e) => {
+            tracing::warn!("upstream ws handshake failed for {ws_url}: {e}");
+            let _ = ctx.store.log_http_call(&HttpCallRecord {
+                session_id: ctx.session_id.clone(),
+                turn_id: None,
+                method: "WS".into(),
+                host: bare_host.into(),
+                path: path.into(),
+                status: Some(502),
+                decision: "allow".into(),
+                secret_hits: 0,
+                body_preview: None,
+            });
+            bad_gateway("upstream ws handshake failed")
+        }
     }
 }
 
@@ -1289,9 +1399,17 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
 
     let mut resp_builder = Response::builder().status(up_resp.status());
     for (k, v) in up_resp.headers() {
+        let lower = k.as_str();
+        if lower.eq_ignore_ascii_case("sec-websocket-extensions")
+            || lower.eq_ignore_ascii_case("content-length")
+            || lower.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
         resp_builder = resp_builder.header(k, v);
     }
     let client_resp = resp_builder.body(empty_body()).unwrap_or_else(|_| Response::new(empty_body()));
@@ -1303,13 +1421,20 @@ where
         };
         let mut down_ws =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), WsRole::Server, None).await;
+        let mut active_tap: Option<SseTurnTap> = None;
+        let mut down_close_sent = false;
+        let mut up_close_sent = false;
+        let mut down_peer_closed = false;
+        let mut up_peer_closed = false;
 
         loop {
             tokio::select! {
                 msg = down_ws.next() => {
                     match msg {
                         Some(Ok(mut m)) => {
-                            if is_llm {
+                            if matches!(&m, WsMessage::Close(_)) {
+                                up_close_sent = true;
+                            } else if is_llm {
                                 if let WsMessage::Text(txt) = &m {
                                     let (redacted, hits) = ctx.vault.redact_for_llm(txt.as_bytes());
                                     if hits > 0 {
@@ -1323,38 +1448,89 @@ where
                                 break;
                             }
                         }
-                        _ => break,
+                        None | Some(Err(_)) => {
+                            down_peer_closed = true;
+                            break;
+                        }
                     }
                 }
                 msg = up_ws.next() => {
                     match msg {
                         Some(Ok(m)) => {
-                            if is_llm {
+                            if matches!(&m, WsMessage::Close(_)) {
+                                down_close_sent = true;
+                            } else if is_llm {
                                 if let WsMessage::Text(txt) = &m {
-                                    let seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                                    let provider = provider_from_host(&bare_host);
-                                    let turn_id = ctx.store.start_turn(&ctx.session_id, seq, provider).unwrap_or(0);
-                                    tap_json_turn_payload(
-                                        turn_id,
-                                        seq,
-                                        provider,
-                                        &ctx.session_id,
-                                        &ctx.store,
-                                        ctx.snapshot.as_ref(),
-                                        &ctx.turn_events,
-                                        txt.as_bytes(),
-                                    );
+                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
+                                        if val.get("type").and_then(|v| v.as_str()).is_some() {
+                                            let tap = active_tap.get_or_insert_with(|| {
+                                                let seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                                let provider = provider_from_host(&bare_host);
+                                                let turn_id = ctx.store.start_turn(&ctx.session_id, seq, provider).unwrap_or(0);
+                                                SseTurnTap::new(
+                                                    turn_id,
+                                                    seq,
+                                                    provider,
+                                                    ctx.session_id.clone(),
+                                                    ctx.store.clone(),
+                                                    ctx.snapshot.clone(),
+                                                    ctx.turn_events.clone(),
+                                                )
+                                            });
+                                            let sse_frame = format!("data: {}\n\n", txt.as_str());
+                                            let _ = tap.feed(sse_frame.as_bytes());
+                                            if tap.is_completed() {
+                                                active_tap = None;
+                                            }
+                                        } else {
+                                            if let Some(mut tap) = active_tap.take() {
+                                                let _ = tap.finish();
+                                            }
+                                            let seq = ctx.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                            let provider = provider_from_host(&bare_host);
+                                            let turn_id = ctx.store.start_turn(&ctx.session_id, seq, provider).unwrap_or(0);
+                                            tap_json_turn_payload(
+                                                turn_id,
+                                                seq,
+                                                provider,
+                                                &ctx.session_id,
+                                                &ctx.store,
+                                                ctx.snapshot.as_ref(),
+                                                &ctx.turn_events,
+                                                txt.as_bytes(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if down_ws.send(m).await.is_err() {
                                 break;
                             }
                         }
-                        _ => break,
+                        None | Some(Err(_)) => {
+                            up_peer_closed = true;
+                            break;
+                        }
                     }
                 }
             }
         }
+
+        if let Some(mut tap) = active_tap.take() {
+            let _ = tap.finish();
+        }
+        if !down_close_sent && !down_peer_closed {
+            let _ = down_ws.close(None).await;
+        }
+        // Flush TLS close_notify down to MITM client so rustls clients do not see UnexpectedEof.
+        let mut down_io = down_ws.into_inner();
+        let _ = down_io.shutdown().await;
+
+        if !up_close_sent && !up_peer_closed {
+            let _ = up_ws.close(None).await;
+        }
+        let mut up_io = up_ws.into_inner();
+        let _ = up_io.shutdown().await;
     });
 
     client_resp
@@ -2133,5 +2309,271 @@ mod tests {
             hdrs.get("x-extra-token").unwrap().to_str().unwrap(),
             "sk_live_PHANTOM_aabbccddeeff"
         );
+    }
+
+    #[tokio::test]
+    async fn wss_tunnel_strips_extensions_sends_close_notify_and_groups_ws_turns() {
+        use futures_util::{SinkExt, StreamExt};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request as WsSrvReq, Response as WsSrvResp};
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let root = std::env::temp_dir().join(format!("ag-wss-fix-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut up_ca_params = CertificateParams::default();
+        up_ca_params.distinguished_name.push(DnType::CommonName, "WSS Mock Upstream Root");
+        up_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        up_ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let up_ca_key = KeyPair::generate().unwrap();
+        let up_ca_cert = up_ca_params.self_signed(&up_ca_key).unwrap();
+        let issuer = Issuer::new(up_ca_params, up_ca_key);
+
+        let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+
+        let up_server_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(leaf_cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+        let up_acceptor = TlsAcceptor::from(up_server_cfg);
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+
+        let saw_upstream_ext = Arc::new(AtomicBool::new(false));
+        let saw_ext_srv = saw_upstream_ext.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = up_listener.accept().await {
+                let acc = up_acceptor.clone();
+                let ext_flag = saw_ext_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acc.accept(tcp).await else { return; };
+                    let mut peek = [0u8; 512];
+                    let Ok(n) = tls.read(&mut peek).await else { return; };
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.contains("GET /health ") {
+                        let body = r#"{"https_close_notify":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
+                    let rewound = RewindStream::new(tls, peek[..n].to_vec());
+                    let Ok(mut ws_srv) = tokio_tungstenite::accept_hdr_async(
+                        rewound,
+                        |req: &WsSrvReq, mut resp: WsSrvResp| {
+                            if req.headers().contains_key("sec-websocket-extensions") {
+                                ext_flag.store(true, Ordering::SeqCst);
+                                resp.headers_mut().insert(
+                                    "Sec-WebSocket-Extensions",
+                                    HeaderValue::from_static("permessage-deflate"),
+                                );
+                            }
+                            Ok(resp)
+                        },
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    if let Some(Ok(WsMessage::Text(_))) = ws_srv.next().await {
+                        let _ = ws_srv
+                            .send(WsMessage::Text(r#"{"type":"response.output_text.delta","delta":"Hi"}"#.into()))
+                            .await;
+                        let _ = ws_srv
+                            .send(WsMessage::Text(r#"{"type":"response.completed"}"#.into()))
+                            .await;
+                    }
+                    let _ = ws_srv.close(None).await;
+                    let mut tls = ws_srv.into_inner().inner;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        struct RewindStream<S> {
+            inner: S,
+            prefix: Vec<u8>,
+            pos: usize,
+        }
+        impl<S> RewindStream<S> {
+            fn new(inner: S, prefix: Vec<u8>) -> Self {
+                Self { inner, prefix, pos: 0 }
+            }
+        }
+        impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RewindStream<S> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos < self.prefix.len() {
+                    let avail = &self.prefix[self.pos..];
+                    let n = avail.len().min(buf.remaining());
+                    buf.put_slice(&avail[..n]);
+                    self.pos += n;
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for RewindStream<S> {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("codex", &ws).unwrap();
+        let vault = Arc::new(Vault::from_secrets(vec![]));
+        let ca = Arc::new(CaAuthority::load_or_create_in(&root.join("ca")).unwrap());
+
+        let mut upstream_roots = RootCertStore::empty();
+        upstream_roots
+            .add(CertificateDer::from(up_ca_cert.der().to_vec()))
+            .unwrap();
+        let custom_upstream_tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(upstream_roots)
+                .with_no_client_auth(),
+        );
+
+        let mut proxy = ProxyServer::start_with_upstream_tls(
+            "127.0.0.1:0".parse().unwrap(),
+            sid.clone(),
+            store.clone(),
+            vault,
+            None,
+            ca.clone(),
+            custom_upstream_tls,
+        )
+        .await
+        .unwrap();
+
+        let mut mitm_roots = RootCertStore::empty();
+        for cert in rustls_pki_types::CertificateDer::pem_slice_iter(
+            ca.ca_cert_pem().as_bytes(),
+        )
+        .flatten()
+        {
+            mitm_roots.add(cert).unwrap();
+        }
+        let client_tls_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(mitm_roots)
+                .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(client_tls_cfg);
+        let auth = format!("127.0.0.1:{}", up_addr.port());
+
+        async fn connect_mitm_tls(
+            proxy_addr: SocketAddr,
+            auth: &str,
+            connector: &TlsConnector,
+        ) -> tokio_rustls::client::TlsStream<TcpStream> {
+            let mut tcp = TcpStream::connect(proxy_addr).await.unwrap();
+            tcp.write_all(format!("CONNECT {auth} HTTP/1.1\r\nHost: {auth}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while tcp.read(&mut b).await.unwrap() == 1 {
+                hdr.push(b[0]);
+                if hdr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            connector
+                .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
+                .await
+                .unwrap()
+        }
+
+        // 1. Verify plain HTTPS GET with Connection: close shuts down MITM TLS cleanly (close_notify).
+        let mut https_tls = connect_mitm_tls(proxy.addr, &auth, &connector).await;
+        https_tls
+            .write_all(format!("GET /health HTTP/1.1\r\nHost: {auth}\r\nConnection: close\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut https_bytes = Vec::new();
+        https_tls
+            .read_to_end(&mut https_bytes)
+            .await
+            .expect("HTTPS close must send TLS close_notify without UnexpectedEof");
+        assert!(String::from_utf8_lossy(&https_bytes).contains("https_close_notify"));
+
+        // 2. Verify WSS with Sec-WebSocket-Extensions: permessage-deflate strips extension,
+        // exchanges frames, and ends with None (clean TLS close_notify, no UnexpectedEof).
+        let tls_ws = connect_mitm_tls(proxy.addr, &auth, &connector).await;
+        let ws_req = hyper::Request::builder()
+            .method("GET")
+            .uri(format!("wss://{auth}/responses"))
+            .header("Host", &auth)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits")
+            .body(())
+            .unwrap();
+        let (mut cli_ws, resp) = tokio_tungstenite::client_async(ws_req, tls_ws).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert!(
+            !resp.headers().contains_key("sec-websocket-extensions"),
+            "Sec-WebSocket-Extensions must be stripped from 101 response: {:?}",
+            resp.headers()
+        );
+        assert!(
+            !saw_upstream_ext.load(Ordering::SeqCst),
+            "Sec-WebSocket-Extensions must not be forwarded upstream"
+        );
+
+        cli_ws
+            .send(WsMessage::Text(r#"{"type":"response.create"}"#.into()))
+            .await
+            .unwrap();
+        assert!(cli_ws.next().await.unwrap().is_ok());
+        assert!(cli_ws.next().await.unwrap().is_ok());
+        assert!(matches!(cli_ws.next().await, Some(Ok(WsMessage::Close(_)))));
+        let after_close = cli_ws.next().await;
+        assert!(
+            after_close.is_none(),
+            "expected clean None after WS Close (TLS close_notify), got: {after_close:?}"
+        );
+
+        proxy.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

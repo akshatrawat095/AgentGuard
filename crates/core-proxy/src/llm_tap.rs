@@ -227,6 +227,10 @@ impl SseTurnTap {
         self.tools.iter().any(|t| t.mutating)
     }
 
+    pub fn is_completed(&self) -> bool {
+        self.completed_logged
+    }
+
     fn inspect_sse_event(&mut self, raw_event: &[u8]) -> (bool, bool) {
         let text = String::from_utf8_lossy(raw_event);
         let mut event_name = String::new();
@@ -453,6 +457,23 @@ impl SseTurnTap {
     }
 }
 
+/// Returns true only when a non-streaming JSON body resembles an LLM completion
+/// rather than config, rate-limit, plugin-list, or telemetry responses.
+pub fn looks_like_llm_completion_json(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    val.get("content").and_then(|v| v.as_array()).is_some()
+        || val.get("choices").and_then(|v| v.as_array()).is_some()
+        || val.get("output").and_then(|v| v.as_array()).is_some()
+        || val.get("candidates").and_then(|v| v.as_array()).is_some()
+        || val
+            .get("message")
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(|v| v.as_array())
+            .is_some()
+}
+
 /// Inspects a non-streaming JSON LLM completion (or single WS response frame),
 /// emitting turn events and running a pre-execution snapshot before release if mutating.
 pub fn tap_json_turn_payload(
@@ -656,5 +677,14 @@ mod tests {
         let cp = store.get_checkpoint_for_turn(tid).unwrap();
         assert_eq!(cp.label, "pre_tool_exec");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_completion_json_does_not_open_fake_turn() {
+        assert!(!looks_like_llm_completion_json(br#"{"status":"ok"}"#));
+        assert!(!looks_like_llm_completion_json(br#"{"plugins":[]}"#));
+        assert!(looks_like_llm_completion_json(br#"{"choices":[{"message":{"role":"assistant"}}]}"#));
+        assert!(looks_like_llm_completion_json(br#"{"output":[{"type":"message"}]}"#));
+        assert!(looks_like_llm_completion_json(br#"{"content":[{"type":"text","text":"hi"}]}"#));
     }
 }
