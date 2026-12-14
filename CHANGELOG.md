@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.3] - 2026-12-14
+
+### Fixed
+- Rewind now checks that the checkpoint belongs to the selected workspace before changing files.
+- Rewind preserves SQLite databases missing from a checkpoint, including skipped and newly created databases, and leaves live databases larger than 50 MiB untouched.
+- Live SQLite restores now use SQLite's backup API so idle connections see restored rows. If a writer blocks the restore, finish the transaction and retry the same checkpoint.
+- Background database retries now update their original checkpoint without replacing it with later workspace changes.
+
+### Added
+- The CLI and desktop console report how many databases rewind left untouched.
+- The README includes a recorded Windows self-test and a read-only `examples/demo/verify.py` helper for checking the billing code and invoices.
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed
