@@ -43,6 +43,10 @@ pub enum SnapshotError {
     Json(#[from] serde_json::Error),
     #[error("missing blob {0}")]
     MissingBlob(String),
+    #[error("cannot rewind {path}: {reason}")]
+    DatabaseRestore { path: PathBuf, reason: String },
+    #[error("checkpoint {id} belongs to {expected}, refusing to rewind {actual}")]
+    WorkspaceMismatch { id: i64, expected: PathBuf, actual: PathBuf },
 }
 
 pub type Result<T> = std::result::Result<T, SnapshotError>;
@@ -92,6 +96,7 @@ pub struct RollbackReport {
     pub pre_rollback_checkpoint_id: i64,
     pub restored_files: usize,
     pub deleted_files: usize,
+    pub preserved_databases: usize,
     pub elapsed_ms: u64,
 }
 
@@ -134,6 +139,9 @@ impl SnapshotEngine {
         let paths = walk_workspace(&self.workspace)?;
         let mut guard = self.manifest.lock().expect("manifest lock poisoned");
         for abs in paths {
+            if is_sqlite_sidecar(&abs) {
+                continue;
+            }
             if let Ok(Some((meta, _))) = capture_file(&abs, &self.blobs_dir, true) {
                 guard.insert(abs, meta);
             }
@@ -263,6 +271,8 @@ impl SnapshotEngine {
             let rel = rel_string(&self.workspace, &db_path);
             let size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
             if size > DEFAULT_DB_CAP_BYTES {
+                self.manifest.lock().expect("manifest lock poisoned").remove(&db_path);
+                any_changed = true;
                 db_states.push(DbStateEntry {
                     rel_path: rel,
                     status: DbBackupStatus::SkippedOversized,
@@ -291,6 +301,7 @@ impl SnapshotEngine {
                     });
                 }
                 Err(reason) => {
+                    self.manifest.lock().expect("manifest lock poisoned").remove(&db_path);
                     any_changed = true;
                     db_states.push(DbStateEntry {
                         rel_path: rel.clone(),
@@ -319,7 +330,7 @@ impl SnapshotEngine {
         )?;
 
         if !async_retries.is_empty() {
-            self.spawn_async_db_retry(checkpoint_id, async_retries, db_states.clone());
+            self.spawn_async_db_retry(checkpoint_id, async_retries, db_states.clone(), serializable_manifest);
         }
 
         Ok(Some(CheckpointOutcome {
@@ -335,11 +346,11 @@ impl SnapshotEngine {
         checkpoint_id: i64,
         pending: Vec<(PathBuf, String, u64)>,
         mut db_states: Vec<DbStateEntry>,
+        mut manifest_snap: WorkspaceManifest,
     ) {
         let store = self.store.clone();
         let blobs_dir = self.blobs_dir.clone();
-        let workspace = self.workspace.clone();
-        let manifest = self.manifest.clone();
+        let dirty_paths = self.dirty_paths.clone();
 
         tokio::spawn(async move {
             let mut unresolved = pending;
@@ -350,16 +361,20 @@ impl SnapshotEngine {
                     let res = tokio::task::spawn_blocking({
                         let db_path = db_path.clone();
                         let blobs_dir = blobs_dir.clone();
-                        move || sqlite_online_backup(&db_path, &blobs_dir, None)
+                        move || {
+                            if std::fs::metadata(&db_path).map_err(|e| e.to_string())?.len() > DEFAULT_DB_CAP_BYTES {
+                                return Err("database exceeds size cap".to_owned());
+                            }
+                            sqlite_online_backup(&db_path, &blobs_dir, None)
+                        }
                     })
                     .await;
 
                     match res {
                         Ok(Ok(meta)) => {
-                            {
-                                let mut guard = manifest.lock().expect("manifest lock poisoned");
-                                guard.insert(db_path, meta);
-                            }
+                            // A later checkpoint may already have changed the live manifest.
+                            manifest_snap.files.insert(rel.clone(), meta);
+                            dirty_paths.insert(db_path);
                             if let Some(entry) = db_states.iter_mut().find(|e| e.rel_path == rel) {
                                 entry.status = DbBackupStatus::AsyncCaptured;
                                 entry.note = Some("Captured by async retry worker".into());
@@ -381,14 +396,6 @@ impl SnapshotEngine {
                 }
             }
 
-            let manifest_snap = {
-                let guard = manifest.lock().expect("manifest lock poisoned");
-                let mut files = BTreeMap::new();
-                for (abs, meta) in guard.iter() {
-                    files.insert(rel_string(&workspace, abs), meta.clone());
-                }
-                WorkspaceManifest { files }
-            };
             if let (Ok(mj), Ok(dj)) = (
                 serde_json::to_string(&manifest_snap),
                 serde_json::to_string(&db_states),
@@ -416,37 +423,72 @@ pub fn rollback_to_checkpoint(
     checkpoint_id: i64,
 ) -> Result<RollbackReport> {
     let started = Instant::now();
-    let workspace = core_store::canonicalize_clean(workspace);
+    let workspace = std::fs::canonicalize(workspace)?;
     let target_cp = store.get_checkpoint(checkpoint_id)?;
-    let target_manifest: WorkspaceManifest = serde_json::from_str(&target_cp.manifest_json)?;
+    let expected = store.session_workspace(&target_cp.session_id)?;
+    if std::fs::canonicalize(&expected).as_ref().ok() != Some(&workspace) {
+        return Err(SnapshotError::WorkspaceMismatch {
+            id: checkpoint_id,
+            expected,
+            actual: core_store::strip_windows_verbatim(workspace),
+        });
+    }
+    let workspace = core_store::strip_windows_verbatim(workspace);
+    let mut target_manifest: WorkspaceManifest = serde_json::from_str(&target_cp.manifest_json)?;
+    // Older checkpoints can contain stale database entries and raw WAL files.
+    let states: Vec<DbStateEntry> = serde_json::from_str(&target_cp.db_states_json)?;
+    for state in states {
+        if !matches!(state.status, DbBackupStatus::Captured | DbBackupStatus::AsyncCaptured) {
+            target_manifest.files.remove(&state.rel_path);
+        }
+    }
+    target_manifest.files.retain(|rel, _| !is_sqlite_sidecar(Path::new(rel)));
 
     // Record pre-rollback snapshot before modifying any workspace files.
     let blobs_dir = core_store::blobs_dir();
     std::fs::create_dir_all(&blobs_dir)?;
     let live_paths = walk_workspace(&workspace)?;
     let mut pre_manifest = WorkspaceManifest::default();
+    let mut preserved_databases = 0;
     for abs in &live_paths {
         if is_sqlite_sidecar(abs) {
             continue;
         }
+        let rel = rel_string(&workspace, abs);
         if is_sqlite_db(abs) {
-            let size = std::fs::metadata(abs).map(|m| m.len()).unwrap_or(0);
-            if size <= DEFAULT_DB_CAP_BYTES {
-                if let Ok(meta) = sqlite_online_backup(abs, &blobs_dir, None) {
-                    pre_manifest
-                        .files
-                        .insert(rel_string(&workspace, abs), meta);
-                }
+            // Absence cannot distinguish a skipped baseline from a newly created DB.
+            if !target_manifest.files.contains_key(&rel)
+                || std::fs::metadata(abs)?.len() > DEFAULT_DB_CAP_BYTES
+            {
+                target_manifest.files.remove(&rel);
+                preserved_databases += 1;
+                continue;
             }
-        } else if let Ok(Some((meta, _))) = capture_file(abs, &blobs_dir, false) {
-            pre_manifest
-                .files
-                .insert(rel_string(&workspace, abs), meta);
+            let reason = match sqlite_online_backup(abs, &blobs_dir, None) {
+                Ok(meta) => {
+                    pre_manifest.files.insert(rel, meta);
+                    continue;
+                }
+                Err(reason) => reason,
+            };
+            // Preserve a replaced/corrupt non-SQLite file verbatim before repairing it.
+            let mut header = [0; 16];
+            let mut file = File::open(abs)?;
+            if file.read(&mut header)? == header.len() && &header == b"SQLite format 3\0" {
+                return Err(SnapshotError::DatabaseRestore {
+                    path: abs.clone(),
+                    reason: format!("cannot save the current database before rewind ({reason})"),
+                });
+            }
+        }
+        if let Some((meta, _)) = capture_file(abs, &blobs_dir, false)? {
+            pre_manifest.files.insert(rel, meta);
         }
     }
     let pre_id = store.insert_checkpoint(
         &target_cp.session_id,
-        target_cp.turn_id,
+        // Keep retries by turn ID pointing at the original checkpoint.
+        None,
         &format!("pre_rollback_to_{checkpoint_id}"),
         &serde_json::to_string(&pre_manifest)?,
         "[]",
@@ -455,43 +497,59 @@ pub fn rollback_to_checkpoint(
     let mut deleted = 0usize;
     let mut restored = 0usize;
 
-    // 1. Delete files created after the target checkpoint (skip symlinks escaping workspace).
+    // Restore databases before touching ordinary files. A busy writer must not
+    // cause an otherwise successful-looking rewind of the source tree.
+    for (rel, meta) in &target_manifest.files {
+        if !is_sqlite_db(Path::new(rel)) && !meta.is_sqlite {
+            continue;
+        }
+        let abs = workspace.join(rel);
+        ensure_safe_workspace_target(&workspace, &abs)?;
+        let bytes = read_blob(&blobs_dir, &meta.blake3)?;
+        let live_sqlite = pre_manifest.files.get(rel).is_some_and(|m| m.is_sqlite);
+        if live_sqlite && meta.is_sqlite {
+            restore_live_database(&abs, &blobs_dir, &bytes)?;
+        } else {
+            // A missing database or a file overwritten with non-SQLite bytes
+            // cannot be opened as a backup destination. Never discard a journal.
+            require_no_pending_journal(&abs)?;
+            if let Some(parent) = abs.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            write_restored_file(&workspace, &abs, &bytes, meta.readonly)?;
+        }
+        restored += 1;
+    }
+
+    // Delete ordinary files created after the target checkpoint.
     for abs in live_paths {
-        if is_sqlite_sidecar(&abs) {
+        if is_sqlite_sidecar(&abs) || is_sqlite_db(&abs) {
             continue;
         }
         let rel = rel_string(&workspace, &abs);
-        if !target_manifest.files.contains_key(&rel) {
+        if pre_manifest.files.contains_key(&rel) && !target_manifest.files.contains_key(&rel) {
             if ensure_safe_workspace_target(&workspace, &abs).is_ok() {
                 if remove_workspace_file(&abs) {
                     deleted += 1;
-                    if is_sqlite_db(&abs) {
-                        remove_sqlite_sidecars(&abs);
-                    }
                 }
             }
         }
     }
 
-    // 2. Restore missing or modified files from the content-addressed blob store.
+    // Restore missing or modified ordinary files from the blob store.
     for (rel, meta) in &target_manifest.files {
+        if meta.is_sqlite || is_sqlite_db(Path::new(rel)) {
+            continue;
+        }
         let abs = workspace.join(rel);
         ensure_safe_workspace_target(&workspace, &abs)?;
-        let unchanged = if abs.exists() && !meta.is_sqlite {
-            current_file_matches(&abs, meta)
-        } else {
-            false
-        };
-        if unchanged {
+        if current_file_matches(&abs, meta) {
             continue;
         }
 
         let bytes = read_blob(&blobs_dir, &meta.blake3)?;
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
-        }
-        if meta.is_sqlite {
-            remove_sqlite_sidecars(&abs);
         }
         write_restored_file(&workspace, &abs, &bytes, meta.readonly)?;
         restored += 1;
@@ -501,6 +559,7 @@ pub fn rollback_to_checkpoint(
         pre_rollback_checkpoint_id: pre_id,
         restored_files: restored,
         deleted_files: deleted,
+        preserved_databases,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -631,11 +690,49 @@ fn sqlite_db_from_sidecar(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn remove_sqlite_sidecars(db_path: &Path) {
-    let base = db_path.to_string_lossy();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let _ = std::fs::remove_file(format!("{base}{suffix}"));
+fn require_no_pending_journal(db_path: &Path) -> Result<()> {
+    // Read-only SQLite connections can leave an empty WAL and its shared
+    // index behind. The index alone contains no database pages.
+    for suffix in ["-wal", "-journal"] {
+        let mut path = db_path.as_os_str().to_owned();
+        path.push(suffix);
+        if Path::new(&path).try_exists()? && std::fs::metadata(&path)?.len() > 0 {
+            return Err(SnapshotError::DatabaseRestore {
+                path: db_path.to_owned(),
+                reason: format!("refusing file replacement while {suffix} contains data"),
+            });
+        }
     }
+    Ok(())
+}
+
+/// Commit through SQLite so open connections see the restored pages through
+/// the same WAL. Dropping an unfinished backup rolls back its transaction.
+fn restore_live_database(db: &Path, blobs_dir: &Path, bytes: &[u8]) -> Result<()> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = blobs_dir.join(format!("restore-{}-{stamp}.sqlite", std::process::id()));
+    let mut file = File::create_new(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        drop(file);
+        // Allow SQLite to clean up its temporary WAL and shared index on close.
+        let source = Connection::open_with_flags(&tmp, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut dest = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        dest.busy_timeout(Duration::from_millis(250))?;
+        let backup = rusqlite::backup::Backup::new(&source, &mut dest)?;
+        match backup.step(-1)? {
+            rusqlite::backup::StepResult::Done => Ok(()),
+            _ => Err(SnapshotError::DatabaseRestore {
+                path: db.to_owned(),
+                reason: "database busy or locked, finish the active transaction and retry".into(),
+            }),
+        }
+    })();
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 fn capture_file(
@@ -725,7 +822,13 @@ fn sqlite_online_backup(
             }
             match backup.step(64) {
                 Ok(rusqlite::backup::StepResult::Done) => break,
-                Ok(rusqlite::backup::StepResult::More | _) => continue,
+                Ok(rusqlite::backup::StepResult::More) => continue,
+                Ok(_) => {
+                    drop(backup);
+                    drop(dst);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err("SQLite backup busy or locked".into());
+                }
                 Err(e) => {
                     drop(backup);
                     drop(dst);
@@ -871,6 +974,128 @@ fn rel_string(workspace: &Path, abs: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_writer_blocks_rewind_before_source_changes_and_allows_retry() {
+        let root = std::env::temp_dir().join(format!("ag-busy-wal-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let code = ws.join("billing.ts");
+        std::fs::write(&code, "before").unwrap();
+        let writer = Connection::open(ws.join("app.sqlite")).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE invoices(id INTEGER PRIMARY KEY);",
+        ).unwrap();
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("test", &ws).unwrap();
+        let turn = store.start_turn(&sid, 1, "test").unwrap();
+        let engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        engine.checkpoint(Some(turn), "base", &[]).unwrap();
+        drop(engine);
+
+        std::fs::write(&code, "after").unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO invoices VALUES(1);").unwrap();
+        let err = rollback_to_turn(&store, &ws, turn).unwrap_err();
+        assert!(matches!(err, SnapshotError::DatabaseRestore { .. }));
+        assert_eq!(std::fs::read_to_string(&code).unwrap(), "after");
+        writer.execute_batch("COMMIT").unwrap();
+        rollback_to_turn(&store, &ws, turn).unwrap();
+        assert_eq!(std::fs::read_to_string(&code).unwrap(), "before");
+        let count: i64 = writer.query_row("SELECT count(*) FROM invoices", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+        drop((writer, store));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewind_restores_wal_rows_for_open_and_new_connections() {
+        let root = std::env::temp_dir().join(format!("ag-live-wal-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = ws.join("app.sqlite");
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE invoices(id INTEGER PRIMARY KEY);
+             INSERT INTO invoices VALUES (1),(2);",
+        ).unwrap();
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM invoices", [], |r| r.get(0)).unwrap()
+        };
+        let reader = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(count(&reader), 2);
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("test", &ws).unwrap();
+        let engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        let cp = engine.checkpoint(None, "base", &[]).unwrap();
+        drop(engine);
+        writer.execute("DELETE FROM invoices WHERE id=2", []).unwrap();
+        assert_eq!(count(&reader), 1);
+
+        let report = rollback_to_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
+        assert_eq!(report.restored_files, 1);
+        assert_eq!(count(&reader), 2);
+        assert_eq!(count(&writer), 2);
+        assert_eq!(count(&Connection::open(&db).unwrap()), 2);
+        rollback_to_checkpoint(&store, &ws, report.pre_rollback_checkpoint_id).unwrap();
+        assert_eq!(count(&reader), 1);
+        drop((reader, writer, store));
+        assert_eq!(count(&Connection::open(&db).unwrap()), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewind_rejects_another_workspace_before_creating_a_safety_checkpoint() {
+        let root = std::env::temp_dir().join(format!("ag-mismatch-{}", core_store::now_ms()));
+        let a = root.join("a");
+        let b = root.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        std::fs::write(b.join("keep.txt"), "original").unwrap();
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("test", &a).unwrap();
+        let turn = store.start_turn(&sid, 1, "test").unwrap();
+        let cp = store.insert_checkpoint(&sid, Some(turn), "base", r#"{"files":{}}"#, "[]").unwrap();
+        for result in [
+            rollback_to_checkpoint(&store, &b, cp),
+            rollback_to_turn(&store, &b, turn),
+        ] {
+            assert!(matches!(result, Err(SnapshotError::WorkspaceMismatch { .. })));
+        }
+        assert_eq!(store.list_checkpoints(Some(&sid), 10).unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(b.join("keep.txt")).unwrap(), "original");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewind_preserves_oversized_database_and_sidecars_while_restoring_code() {
+        let root = std::env::temp_dir().join(format!("ag-db-cap-{}", core_store::now_ms()));
+        let ws = root.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let db = ws.join("large.sqlite");
+        let wal = ws.join("large.sqlite-wal");
+        let code = ws.join("main.rs");
+        File::create(&db).unwrap().set_len(DEFAULT_DB_CAP_BYTES + 1).unwrap();
+        std::fs::write(&wal, "initial").unwrap();
+        std::fs::write(&code, "before").unwrap();
+        let store = Store::open(&root.join("flight.db")).unwrap();
+        let sid = store.start_session("test", &ws).unwrap();
+        let engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        let cp = engine.checkpoint(None, "base", &[]).unwrap();
+        drop(engine);
+        std::fs::write(&wal, "current").unwrap();
+        std::fs::write(&code, "after").unwrap();
+        let report = rollback_to_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
+        assert_eq!(report.preserved_databases, 1);
+        assert_eq!(report.deleted_files, 0);
+        assert_eq!(std::fs::metadata(&db).unwrap().len(), DEFAULT_DB_CAP_BYTES + 1);
+        assert_eq!(std::fs::read_to_string(&wal).unwrap(), "current");
+        assert_eq!(std::fs::read_to_string(&code).unwrap(), "before");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn snapshot_and_rollback_restores_deleted_src_and_wal_sqlite() {

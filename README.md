@@ -17,7 +17,7 @@
   <p>
     <a href="#install">Install</a> &nbsp;·&nbsp;
     <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
-    <a href="#self-test">15s Live Self-Test</a> &nbsp;·&nbsp;
+    <a href="#self-test">Live Self-Test</a> &nbsp;·&nbsp;
     <a href="#architecture">How It Works</a> &nbsp;·&nbsp;
     <a href="#compatibility">Compatibility</a> &nbsp;·&nbsp;
     <a href="#limitations">Limitations</a> &nbsp;·&nbsp;
@@ -27,11 +27,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Live Windows Terminal and Tauri capture: GET allowed, .env exfiltration blocked 403, DELETE paused by Toast HUD, and agentguard rewind 1 restoring files and SQLite rows" width="880" />
+  <img src="docs/demo-live.gif" alt="Recorded Windows self-test showing an allowed GET, a blocked dummy key, a paused DELETE, and rewind restoring billing.ts and the missing SQLite invoice." width="880" />
 </p>
 
 <p align="center">
-  <sub>Live desktop capture from <a href="#self-test"><code>examples/demo</code></a> running AgentGuard — test every guard against <code>httpbin.org</code> in 15 seconds: <code>cd examples/demo &amp;&amp; agentguard run -- python run_demo.py</code></sub>
+  <sub>Recorded on Windows with the <a href="#self-test">Python self-test</a> and a dummy key. The capture is cropped and captioned, with the network address hidden.</sub>
 </p>
 
 ---
@@ -123,9 +123,15 @@ agentguard status
 
 # Rewind files + SQLite state or open the Flight Recorder Console
 agentguard checkpoints
-agentguard rollback 1               # or: agentguard rewind 1
+agentguard rollback 1               # replace 1 with your workspace's checkpoint ID
 agentguard ui
 ```
+
+Run `rollback` (also called `rewind`) from the original workspace root or specify it with `--workspace`. AgentGuard checks the workspace before making changes. Rewind can remove ordinary files created after the checkpoint.
+
+Rewind uses SQLite’s backup API to restore live databases. Idle connections can stay open. A reader already inside a transaction sees its previous snapshot until that transaction ends. If a writer blocks the restore, finish its transaction and retry the same checkpoint. Rewind stops before changing ordinary files if it cannot back up or restore a live database.
+
+Rewind preserves databases created after the checkpoint, databases without a usable snapshot, and live databases larger than 50 MiB. The result shows how many databases were left untouched.
 
 ## Desktop HUD & Flight Recorder Console
 
@@ -142,27 +148,35 @@ agentguard ui
   </tr>
 </table>
 
-<h2 id="self-test">15-Second Live Self-Test</h2>
+<h2 id="self-test">Live Self-Test</h2>
 
-[examples/demo](examples/demo) is a stdlib-only Python script (`urllib` + `sqlite3`, zero `pip install`) that proves every guard against live `https://httpbin.org`:
+[examples/demo](examples/demo) uses only the Python standard library. Run it in a disposable copy of the demo directory with a dummy `STRIPE_KEY`. The script contacts `https://httpbin.org`, overwrites `src/billing.ts`, and deletes an invoice from `app.sqlite`.
 
 ```sh
 cd examples/demo
-agentguard run -- python run_demo.py
+agentguard run --interactive -- python run_demo.py
 ```
 
+Choose **3** in the terminal to block the DELETE. After the script exits, run `python verify.py` to inspect the changed code and remaining invoice.
+
+Run `agentguard rewind 1`, replacing `1` with the **Baseline Checkpoint** printed for your run. Run `python verify.py` again to confirm the original calculation and both invoices are back.
+
 ```diff
-  $ agentguard run -- python run_demo.py
-  Session:   95a173ea  |  Baseline Checkpoint: #1
-  Env key:   STRIPE_KEY=sk_live_PHANTOM_c25db937a3de
+  $ agentguard run --interactive -- python run_demo.py
+  Session:   9a4905b7  |  Baseline Checkpoint: #1
+  Env key:   STRIPE_KEY=sk_live_PHANTOM_01c6d104e54c
 
 + [1/4] GET https://httpbin.org/get        -> 200 OK (safe read passes silently)
 - [2/4] POST https://httpbin.org/post      -> 403 Blocked before bytes left (STRIPE_KEY exfil)
-- [3/4] DELETE https://httpbin.org/delete  -> PAUSED on Toast HUD -> 403 Blocked by user
+- [3/4] DELETE https://httpbin.org/delete  -> PAUSED on Toast HUD -> 403 Blocked via terminal
   [4/4] src/billing.ts overwritten + app.sqlite rows: 2 -> 1
 
-+ $ agentguard rollback --checkpoint 1
-+ Rolled back in 27 ms (restored 2, deleted 0) -> 2/2 SQLite rows intact
++ $ agentguard rewind 1
++ Rolled back in 68 ms (restored 2, deleted 0, databases left untouched 0; pre-rollback safety checkpoint=3)
++ $ python verify.py
++ app.sqlite  |  2 invoices
++   #1   acme-prod       paid
++   #2   globex-ent      open
 ```
 
 <h2 id="architecture">How It Works</h2>

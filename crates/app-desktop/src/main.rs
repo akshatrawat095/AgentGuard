@@ -41,6 +41,7 @@ struct RollbackPayload {
     pre_rollback_checkpoint_id: i64,
     restored_files: usize,
     deleted_files: usize,
+    preserved_databases: usize,
     elapsed_ms: u64,
 }
 
@@ -230,6 +231,7 @@ async fn trigger_rollback(
             pre_rollback_checkpoint_id,
             restored_files,
             deleted_files,
+            preserved_databases,
             elapsed_ms,
         }) = send_ipc_request(
             &state.endpoint,
@@ -246,6 +248,7 @@ async fn trigger_rollback(
                 pre_rollback_checkpoint_id,
                 restored_files,
                 deleted_files,
+                preserved_databases,
                 elapsed_ms,
             });
         }
@@ -264,6 +267,7 @@ async fn trigger_rollback(
         pre_rollback_checkpoint_id: report.pre_rollback_checkpoint_id,
         restored_files: report.restored_files,
         deleted_files: report.deleted_files,
+        preserved_databases: report.preserved_databases,
         elapsed_ms: report.elapsed_ms,
     })
 }

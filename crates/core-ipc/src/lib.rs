@@ -138,6 +138,8 @@ pub enum IpcResponse {
         pre_rollback_checkpoint_id: i64,
         restored_files: usize,
         deleted_files: usize,
+        #[serde(default)]
+        preserved_databases: usize,
         elapsed_ms: u64,
     },
     Ok {
@@ -574,6 +576,7 @@ async fn handle_request(state: &IpcServerState, peer_pid: Option<u32>, req: IpcR
                     pre_rollback_checkpoint_id: report.pre_rollback_checkpoint_id,
                     restored_files: report.restored_files,
                     deleted_files: report.deleted_files,
+                    preserved_databases: report.preserved_databases,
                     elapsed_ms: report.elapsed_ms,
                 },
                 Err(e) => IpcResponse::Error {

@@ -637,10 +637,11 @@ fn cmd_rollback(turn: Option<i64>, checkpoint: Option<i64>, workspace: Option<Pa
         bail!("specify a checkpoint ID (`agentguard rollback 1`), `--checkpoint <ID>`, or `--turn <ID>`");
     };
     println!(
-        "Rolled back in {} ms (restored {}, deleted {}; pre-rollback safety checkpoint={})",
+        "Rolled back in {} ms (restored {}, deleted {}, databases left untouched {}; pre-rollback safety checkpoint={})",
         report.elapsed_ms,
         report.restored_files,
         report.deleted_files,
+        report.preserved_databases,
         report.pre_rollback_checkpoint_id
     );
     Ok(())

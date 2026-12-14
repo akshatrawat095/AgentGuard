@@ -249,6 +249,7 @@ export const useGuardStore = create<GuardState>((set, get) => ({
       pre_rollback_checkpoint_id: number;
       restored_files: number;
       deleted_files: number;
+      preserved_databases: number;
       elapsed_ms: number;
     }>("trigger_rollback", {
       checkpointId,
@@ -256,7 +257,7 @@ export const useGuardStore = create<GuardState>((set, get) => ({
       workspace,
     });
     set({
-      statusMessage: `Rewound in ${res.elapsed_ms} ms (${res.restored_files} restored, ${res.deleted_files} deleted; safety cp #${res.pre_rollback_checkpoint_id})`,
+      statusMessage: `Rewound in ${res.elapsed_ms} ms (${res.restored_files} restored, ${res.deleted_files} deleted, ${res.preserved_databases} databases left untouched, safety cp #${res.pre_rollback_checkpoint_id})`,
     });
     const sid = get().selectedSessionId;
     if (sid) {

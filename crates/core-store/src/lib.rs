@@ -319,6 +319,16 @@ impl Store {
         Ok(id)
     }
 
+    pub fn session_workspace(&self, session_id: &str) -> Result<PathBuf> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let path: String = conn.query_row(
+            "SELECT workspace FROM sessions WHERE id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(PathBuf::from(path))
+    }
+
     pub fn end_session(&self, session_id: &str, status: &str) -> Result<()> {
         let conn = self.conn.lock().expect("store lock poisoned");
         conn.execute(
