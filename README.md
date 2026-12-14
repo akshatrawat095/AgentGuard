@@ -75,7 +75,20 @@ Use AgentGuard alongside version control and backups. Rewind applies to the loca
 
 <h2 id="install">Install</h2>
 
-Prebuilt archives ship for **Windows (`x86_64`, `ARM64`)**, **macOS (`Apple Silicon`)**, and **Linux (`x86_64`)**:
+[Prebuilt archives](https://github.com/akshatrawat095/AgentGuard/releases/latest) are available for **Windows x64 and ARM64**, **Apple Silicon Macs**, and **Linux x86_64**. Choose one installation method.
+
+### Homebrew
+
+Install from the [AgentGuard tap](https://github.com/akshatrawat095/homebrew-tap).
+
+```sh
+brew install akshatrawat095/tap/agentguard
+agentguard --version
+```
+
+On Apple Silicon, the tap includes the CLI and desktop console. On Linux x86_64, it installs the headless CLI. Use `agentguard run --interactive --no-ui -- codex` for terminal approvals, or use the script below if you want the Linux desktop console.
+
+### Install scripts
 
 ```powershell
 # Windows (PowerShell)
@@ -86,6 +99,8 @@ irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/ins
 # macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh | sh
 ```
+
+The [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/506182) is pending. For now, use the Windows script or download the ZIP for your architecture.
 
 <details>
 <summary>Verify release checksums &amp; GitHub build provenance</summary>
@@ -116,7 +131,7 @@ For a terminal-only session, use `agentguard run --interactive --no-ui -- codex`
 agentguard status
 agentguard rules
 agentguard checkpoints
-agentguard ui
+agentguard ui   # requires the desktop console
 ```
 
 To restore a checkpoint, run `agentguard rewind 1` from the original workspace root, replacing `1` with the ID from `agentguard checkpoints`. The equivalent command is `agentguard rollback --checkpoint 1`. Use `--workspace` to specify the original root explicitly. AgentGuard checks the workspace before making changes.
@@ -334,7 +349,9 @@ Before removing AgentGuard, stop active sessions and save any checkpoints or con
    ```sh
    agentguard untrust-ca
    ```
-4. Remove the installed binaries from `~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\AgentGuard\bin` on Windows. Deleting `~/.agentguard` also removes local history, snapshots, and MCP configuration backups.
+4. For Homebrew, run `brew uninstall akshatrawat095/tap/agentguard`. For script installations, remove the installed binaries from `~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\AgentGuard\bin` on Windows.
+
+Deleting `~/.agentguard` also removes local history, snapshots, and MCP configuration backups.
 
 ## Community feedback
 
