@@ -2,10 +2,10 @@
   <img src="crates/app-desktop/icons/icon.png" width="84" alt="AgentGuard" />
   <h1>AgentGuard</h1>
   <p>
-    <strong>Local runtime guardrail, phantom <code>.env</code> vault, and instant file + SQLite rewind for AI coding agents.</strong>
+    <strong>Review outbound requests, mask detected secrets, and rewind files and SQLite databases for AI coding agents.</strong>
   </p>
   <p>
-    Claude Code · Codex · Gemini CLI · Cursor · Antigravity · Ollama · Stdio MCP
+    Claude Code · Codex CLI · Gemini CLI · Local LLMs · <a href="#compatibility">Cursor and Antigravity integrations</a>
   </p>
   <p>
     <a href="https://github.com/akshatrawat095/AgentGuard/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/akshatrawat095/AgentGuard/ci.yml?branch=main&style=flat-square&label=CI&color=1F6A71&labelColor=2B1C15" alt="CI status" /></a>
@@ -42,42 +42,36 @@
 
 ## What Is AgentGuard?
 
-**AgentGuard** is an out-of-process runtime guardrail and local flight recorder for AI coding agents. Instead of trusting an agent's own interactive terminal prompts—or installing system-wide root certificates and kernel drivers—you launch any CLI agent or script through `agentguard run -- <command>`. AgentGuard wraps that child process behind a local HTTP/HTTPS proxy, a phantom `.env` vault, and a turn-coupled snapshotter, while logging every request, LLM turn, MCP frame, and workspace diff to a local SQLite WAL store.
-
-Everything runs strictly in userspace on your workstation (Windows, macOS, and Linux). Safe read traffic passes silently, dangerous outbound writes freeze mid-flight on an always-on-top **Toast HUD** (or headless `--interactive` terminal prompt), real secrets stay out of the child's environment, and mutating turns pair with incremental workspace + WAL-safe SQLite checkpoints you can rewind in milliseconds.
+**AgentGuard** runs a coding agent or script as a supervised process on Windows, macOS, or Linux. Start it from your project root with `agentguard run -- <command>`. Its local flight recorder stores session data in SQLite, including requests that reach the proxy, recognized model turns, and checkpoint metadata.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <strong>1. Mid-Flight HTTP/HTTPS Pause HUD</strong><br />
-      Holds <code>DELETE</code>, <code>PUT</code>, <code>PATCH</code>, cloud infra writes, GraphQL mutations, and unapproved external writes before bytes leave.<br /><br />
-      Decide live with <code>[1] Allow</code> · <code>[2] Read-Only</code> · <code>[3] Block 403</code> · <code>[Esc] Kill Tree</code>.
+      <strong>1. Review outbound requests</strong><br />
+      When a proxied request needs approval, AgentGuard pauses it and shows a desktop prompt. Use <code>--interactive</code> for terminal decisions.<br /><br />
+      Choose Allow, Read-Only, Block, or Kill and Rewind.
     </td>
     <td width="50%" valign="top">
-      <strong>2. Phantom <code>.env</code> Secret Vault</strong><br />
-      Replaces <code>.env*</code> secrets in the wrapped child with format-preserving <code>PHANTOM_</code> tokens (<code>sk_live_PHANTOM_...</code>).<br /><br />
-      Unmasks only for allowed API hosts, scrubs LLM prompts, and blocks disk-read leaks across raw, JSON, Base64, and URL encoding.
+      <strong>2. Mask detected secrets</strong><br />
+      AgentGuard substitutes <code>PHANTOM_</code> values for detected <code>.env*</code> secrets in the child environment. By default, files on disk stay unchanged.<br /><br />
+      The proxy can restore values for approved destinations and block recognized leaks in traffic it can inspect.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <strong>3. Turn-Coupled Workspace + SQLite Rewind</strong><br />
-      Captures incremental BLAKE3 + zstd blobs and WAL-safe SQLite Online Backups (60 ms sync budget) on mutating tool calls and session edits.<br /><br />
-      Restore wiped code and deleted rows cleanly via <code>agentguard rollback</code> or the Console <code>Rewind</code> button.
+      <strong>3. Rewind files and SQLite databases</strong><br />
+      AgentGuard takes a starting checkpoint and can capture additional checkpoints before recognized tool calls that change files.<br /><br />
+      Review available checkpoints with <code>agentguard checkpoints</code>. Restore one from the CLI or the desktop console.
     </td>
     <td width="50%" valign="top">
-      <strong>4. Local LLMs, MCP Drift &amp; Pinned TLS</strong><br />
-      Auto reverse-proxies <code>OLLAMA_HOST</code> (<code>127.0.0.1:11434</code>), <code>OPENAI_BASE_URL</code>, and <code>ANTHROPIC_BASE_URL</code> with <code>NO_PROXY</code> untouched.<br /><br />
-      Detects stdio MCP <code>tools/list</code> schema drift and downgrades certificate-pinned clients cleanly to L4 <code>CONNECT</code> rules.
+      <strong>4. Monitor local models and MCP tools</strong><br />
+      AgentGuard can forward supported local model requests through a loopback proxy.<br /><br />
+      Wrap compatible stdio MCP servers separately to detect changes to tool descriptions and input schemas.
     </td>
   </tr>
 </table>
 
-| Approach | What it misses | What AgentGuard adds |
-| :--- | :--- | :--- |
-| **Built-in agent prompts** | Run inside the agent; miss `.env` reads and outbound HTTP calls inside subprocesses or scripts | Intercepts child HTTP/HTTPS traffic and secrets externally with `403` / mid-flight HUD pauses |
-| **Docker / Devcontainers** | Still hand real secrets to code inside the container; no mid-flight verb pause or SQLite turn rewind | Injects `PHANTOM_` tokens instead of raw secrets and rewinds files + WAL SQLite per turn |
-| **Plain `git` commits** | Tracks committed source only, not mixed uncommitted edits, untracked files, or SQLite rows | Captures incremental workspace + WAL-safe SQLite Online Backups automatically |
+Use AgentGuard alongside version control and backups. Rewind applies to the local workspace. It cannot undo a request that a remote service has already processed.
 
 <h2 id="install">Install</h2>
 
@@ -106,32 +100,28 @@ gh attestation verify agentguard-linux-x86_64.tar.gz --owner akshatrawat095
 
 ## Quickstart
 
-Wrap any CLI agent or script. AgentGuard generates a scoped CA bundle (`~/.agentguard/ca/bundle.pem`) and injects `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, and `DENO_CERT` automatically, preserving existing corporate CAs and `NO_PROXY` rules without touching your system Root store.
+Open a terminal in the project you want to protect. Choose the command for your installed CLI or script. Running it in an IDE terminal supervises that command without automatically wrapping the editor or its extensions.
 
 ```sh
-# Wrap CLI coding agents or scripts directly
 agentguard run -- claude
 agentguard run -- codex
 agentguard run -- gemini
 agentguard run -- python my_agent.py
+```
 
-# Optional: mask untracked .env* files on disk too, or add OS sandbox + terminal prompts
-agentguard run --strict-env-mask -- claude
-agentguard run --sandbox --interactive --no-ui -- node script.js
+For a terminal-only session, use `agentguard run --interactive --no-ui -- codex`. For optional OS sandboxing, add `--sandbox` before `--`. To mask eligible untracked `.env*` files on disk during a session, add `--strict-env-mask`.
 
-# Manage persistent host rules and inspect session state
-agentguard rules allow api.stripe.com
-agentguard rules allow-readonly api.github.com
-agentguard rules block pastebin.com
+```sh
+# Inspect sessions, rules, and available checkpoints
 agentguard status
-
-# Rewind files + SQLite state or open the Flight Recorder Console
+agentguard rules
 agentguard checkpoints
-agentguard rollback 1               # replace 1 with your workspace's checkpoint ID
 agentguard ui
 ```
 
-Run `rollback` (also called `rewind`) from the original workspace root or specify it with `--workspace`. AgentGuard checks the workspace before making changes. Rewind can remove ordinary files created after the checkpoint.
+To restore a checkpoint, run `agentguard rewind 1` from the original workspace root, replacing `1` with the ID from `agentguard checkpoints`. The equivalent command is `agentguard rollback --checkpoint 1`. Use `--workspace` to specify the original root explicitly. AgentGuard checks the workspace before making changes.
+
+**Rewind can remove ordinary files created after the checkpoint**, including files you created yourself. Save any work you want to keep first.
 
 Rewind uses SQLite’s backup API to restore live databases. Idle connections can stay open. A reader already inside a transaction sees its previous snapshot until that transaction ends. If a writer blocks the restore, finish its transaction and retry the same checkpoint. Rewind stops before changing ordinary files if it cannot back up or restore a live database.
 
@@ -143,11 +133,11 @@ Rewind preserves databases created after the checkpoint, databases without a usa
   <tr>
     <td width="38%" valign="top">
       <img src="docs/toast-hud.png" alt="Toast HUD pausing DELETE https://httpbin.org/delete" width="100%" />
-      <p><sub><strong>Pause Toast HUD:</strong> Always-on-top Tauri overlay freezes outbound mutations mid-flight until you choose Allow, Read-Only, Block <code>403</code>, or Kill.</sub></p>
+      <p><sub><strong>Approval prompt</strong> · Review a paused request before deciding whether to allow or block it.</sub></p>
     </td>
     <td width="62%" valign="top">
       <img src="docs/mission-control.png" alt="Mission Control timeline showing Allowed, Blocked Policy, Secret Caught, Blocked 403, and app.sqlite + src/billing.ts next to Rewind" width="100%" />
-      <p><sub><strong>Firewall Console:</strong> Timeline per session showing LLM turns, HTTP verdicts, caught secret patterns, security alerts, and file/SQLite diffs next to <code>Rewind</code>.</sub></p>
+      <p><sub><strong>Flight Recorder Console</strong> · Inspect recorded turns, network decisions, and available checkpoints for a session.</sub></p>
     </td>
   </tr>
 </table>
@@ -189,53 +179,92 @@ Run `agentguard rewind 1`, replacing `1` with the **Baseline Checkpoint** printe
 flowchart LR
   CLI["agentguard run -- agent"] --> SUP["Supervisor · PHANTOM_ .env + bundle.pem"]
   SUP --> CHILD["Wrapped Agent Process"]
-  CHILD -->|"HTTPS / WS"| PROXY["Guard Proxy · Policy + Leak Scan + L4 Fallback"]
-  CHILD -->|"Loopback LLM"| REV["Local LLM Proxy · Redact + SSE/NDJSON Tap"]
-  PROXY -->|"Mutating Verb"| HUD["Toast HUD / Terminal Prompt"]
-  REV -->|"Tool Terminator"| SNAP["Snapshotter · BLAKE3 + zstd + SQLite"]
-  PROXY --> STORE["Flight Recorder · SQLite WAL"]
+  CHILD -->|"Proxied traffic"| PROXY["HTTP / HTTPS / WebSocket proxy"]
+  CHILD -->|"Configured loopback endpoint"| REV["Local model proxy"]
+  PROXY -->|"Approval required"| HUD["Desktop or terminal prompt"]
+  SUP -->|"Session baseline"| SNAP["File and SQLite checkpoints"]
+  REV -->|"Recognized tool calls"| SNAP
+  PROXY -->|"Recognized tool calls"| SNAP
+  PROXY --> STORE["Flight recorder · SQLite WAL"]
   SNAP --> STORE
   STORE --> UI["Firewall Console · Timeline + Rewind"]
 ```
 
-### Under the Hood
+### What a supervised session covers
 
-1. **Scoped proxy without OS trust-store edits:** `agentguard run` launches your agent as a supervised child, starts a local HTTP/HTTPS/WebSocket proxy, and injects `~/.agentguard/ca/bundle.pem` via `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `DENO_CERT`, `GIT_SSL_CAINFO` (plus OpenSSL backend on Windows), and `CARGO_HTTP_CAINFO`—merging existing corporate CAs while leaving `NO_PROXY` untouched so localhost databases and dev servers never hit the proxy. Local LLM runtimes (`OLLAMA_HOST`, loopback `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) get dedicated loopback forwarders automatically.
-2. **Smart Guard policy, SSRF pinning & Toast HUD:** LLM hosts, major package registries, and read-only `GET`/`HEAD`/`OPTIONS` requests auto-pass. Mutating verbs (`DELETE`, `PUT`, `PATCH`), cloud infra writes, GraphQL mutations, and unapproved external calls pause mid-flight on the lazy-spawned Tauri Toast HUD over peer-PID verified IPC and ephemeral 256-bit UI tokens (with a `400 ms` accidental-keypress grace window). Single-resolve DNS IP pinning blocks cloud metadata IPs (`169.254.169.254`, `metadata.google.internal`, `100.100.100.200`) and private DNS rebinding; certificate-pinned binaries (`rustls`, etc.) downgrade on TLS alerts to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`).
-3. **Phantom `.env` vault & multi-encoding leak scan:** By default (`SafeEnvOnly`), secrets from `.env*` files are replaced only inside the wrapped child's environment (`envp`) with format-preserving `PHANTOM_` tokens (`sk_live_PHANTOM_...`), keeping concurrent local servers intact (use `--strict-env-mask` to mask untracked disk files too via a `ChaCha20-Poly1305` recovery journal). Outbound requests swap real values back strictly for allow-listed target hosts, scrub LLM payloads, and block raw, JSON-escaped, Base64, and URL-encoded secret leaks with explicit `403`.
-4. **Turn-coupled workspace + SQLite Online Backup rewind:** Zero-buffered SSE/NDJSON taps trigger incremental **BLAKE3 + zstd** file snapshots and **WAL-safe SQLite Online Backups** (`60 ms` synchronous cap, `50 MB` DB size cap) on baseline, mutating tool turns, and session end, with path/symlink confinement checks during `agentguard rollback` / `rewind`.
-5. **MCP schema-drift wiretap, `PreToolUse` hooks & OS sandbox:** `agentguard mcp wrap` pins stdio `tools/list` definitions (`description` + `inputSchema`) via canonical JSON + BLAKE3 hashing to block rug-pull mutations before tool execution; `agentguard hook install` adds `PreToolUse` dangerous-command and `.env*` guards; and `--sandbox` enforces native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt).
+- **Traffic.** AgentGuard sets proxy and certificate variables for the child process. A client must honor those settings for inspection to work. AgentGuard keeps existing `NO_PROXY` entries and adds `localhost`, `127.0.0.1`, and `::1`. The default setup leaves the OS trust store unchanged.
+- **Decisions.** AgentGuard can allow, block, or pause a request based on the destination, method, content it can inspect, and configured rules. Use `agentguard rules` to review persistent host rules.
+- **Checkpoints.** AgentGuard stores file contents using BLAKE3 and zstd. It uses SQLite’s online backup API for recognized databases. Incremental SQLite capture has a 60 ms synchronous budget and may retry in the background. That budget does not describe total checkpoint or rewind time.
+- **Turn history.** AgentGuard can identify tool calls in supported model responses. An unrecognized response may leave the session without a checkpoint for that turn. Check `agentguard checkpoints` before choosing a restore point.
+
+<details>
+<summary>Optional persistent host rules</summary>
+
+These examples change policy for future sessions. Apply only the rules you intend to keep.
+
+```sh
+agentguard rules allow api.stripe.com
+agentguard rules allow-readonly api.github.com
+agentguard rules block pastebin.com
+```
+
+</details>
 
 <h2 id="compatibility">Agent &amp; Runtime Support</h2>
 
-| Target | Integration | Capabilities Covered |
-| :--- | :--- | :--- |
-| **Claude Code / Codex / Gemini CLI** | `agentguard run -- <cli>` | HTTP/HTTPS pause HUD, ChatGPT/OAuth &amp; API-key unmasking, LLM turn tap, snapshots |
-| **Ollama / LM Studio / vLLM** | Automatic (`OLLAMA_HOST`, loopback base URLs) | Zero-buffer SSE + NDJSON turn tap, `.env` redaction, `NO_PROXY` kept intact |
-| **Git / Cargo / Node / Python / `uv` / Deno** | Scoped `bundle.pem` + `undici` + `GIT_CONFIG` | Zero OS trust-store changes on Windows, macOS &amp; Linux; OpenSSL `curl` via `CURL_CA_BUNDLE` |
-| **Cursor / Antigravity IDE** | `agentguard mcp wrap` &amp; `hook install` | Stdio MCP `tools/list` schema-drift blocking + `PreToolUse` command guards |
-| **Rust `rustls` / Pinned SDKs** | Session `pinned_hosts` + `pinned_passthrough` | Auto-downgrades after pinning alert to L4 `CONNECT` host rules (`TlsPinnedL4Fallback`) |
-| **Go / Windows `curl.exe` / Static Binaries** | Optional `agentguard trust-ca` / L4 fallback | System Root path for binaries ignoring `SSL_CERT_FILE` (or automatic L4 retry passthrough) |
+### CLI agents
 
-### Hooks, MCP &amp; Diagnostics
+| Agent | Start a supervised session | Optional workspace hook |
+| :--- | :--- | :--- |
+| Claude Code | `agentguard run -- claude` | `agentguard hook install --target claude` |
+| Codex CLI | `agentguard run -- codex` | No dedicated installer |
+| Gemini CLI | `agentguard run -- gemini` | No dedicated installer |
+
+The installer provides `agentguard`. Any shortcut such as `codex-guarded` needs to be set up separately.
+
+### Editors and extensions
+
+| Integration | What AgentGuard can configure | Coverage limits |
+| :--- | :--- | :--- |
+| Cursor | Wrap stdio MCP servers in `.cursor/mcp.json` or `~/.cursor/mcp.json` | No Cursor hook installer. Only wrapped server traffic goes through the MCP monitor. |
+| Antigravity IDE | Wrap compatible stdio MCP servers and install a workspace `PreToolUse` hook | The hook checks tool calls that the IDE passes to it. |
+| VS Code and the Codex IDE extension | Run a supervised CLI in the integrated terminal | No dedicated AgentGuard integration for the editor or extension. |
+
+MCP wrapping and hooks do not intercept ordinary editor saves. A checkpoint can still include changes made by an editor in the same workspace during a supervised session.
+
+### Local models and other runtimes
+
+| Runtime | How to use it |
+| :--- | :--- |
+| Ollama | AgentGuard checks for a loopback `OLLAMA_HOST`. If unset, it probes `127.0.0.1:11434`. |
+| LM Studio, vLLM, and compatible servers | Set `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` to the server’s loopback URL before launching the client through AgentGuard. The client must use that variable. |
+| Git, Cargo, Node.js, Python, and other tools | Run the tool under `agentguard run`. Proxy settings and certificate support vary by client. See [Limitations](#limitations) for pinned TLS. |
+
+### Configure MCP and hooks
+
+Run `agentguard doctor` to check detected configs, certificate paths, and sandbox availability. Choose the integration you need.
+
+**Stdio MCP.** Use `--config` to edit a single file. For example, run this from a Cursor project that already has a workspace MCP configuration.
 
 ```sh
-# Pin stdio MCP tool schemas (~/.claude.json, .mcp.json, .cursor/mcp.json, ~/.gemini/config/mcp_config.json)
-agentguard mcp wrap
-agentguard mcp unwrap
+agentguard mcp wrap --config .cursor/mcp.json
+```
 
-# Install PreToolUse dangerous-command guards (rm -rf, del /s, ~/.ssh read attempts)
+AgentGuard wraps entries with a `command` in `mcpServers`, including Claude’s nested `projects.*.mcpServers`. Restart the affected server so it launches through AgentGuard. The wrapper checks tool descriptions and input schemas for changes during the session. To undo the change, run `agentguard mcp unwrap --config .cursor/mcp.json`.
+
+Without `--config`, both `wrap` and `unwrap` process **all discovered configuration files**. These include `.mcp.json`, `~/.claude.json`, the Cursor paths above, `~/.gemini/config/mcp_config.json`, and `~/.gemini/antigravity/mcp_config.json`.
+
+**Workspace hooks.** Run only the command for your client from the project root. Review existing hook settings first.
+
+```sh
 agentguard hook install --target claude        # writes .claude/settings.local.json
 agentguard hook install --target antigravity   # writes .agents/hooks.json
-
-# Verify CA bundle paths, OS sandbox availability, and discovered IDE configs
-agentguard doctor
 ```
 
 <details>
-<summary>Optional: System CA trust (<code>trust-ca</code> / <code>untrust-ca</code>) for Go &amp; static binaries</summary>
+<summary>Optional OS trust store changes</summary>
 
-Only required if you run statically compiled binaries (such as Go tools using system roots only) that ignore `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. The root CA keypair is generated strictly on local disk under `~/.agentguard/ca/` and never leaves your machine.
+If a client ignores the per-process CA bundle and relies on system roots, review its trust settings before using `agentguard trust-ca`. This command changes trust outside the supervised process. It does not disable certificate pinning.
 
 ```sh
 agentguard trust-ca     # add local CA to user/system trust store
@@ -277,38 +306,35 @@ cargo build --release --workspace
 | `crates/app-desktop` | Tauri v2 + React 19 + Tailwind CSS v4 Mission Control &amp; Toast HUD (`agentguard-ui`) |
 | `crates/core-proxy` | HTTPS MITM / WebSocket proxy, L4 pinned-TLS fallback, Smart Guard policy, SSE/NDJSON turn tap |
 | `crates/core-vault` | `.env` phantom secret replacement, host-scoped unmasking, leak scanner, encrypted crash-safe recovery journal |
-| `crates/core-snapshot` | Incremental BLAKE3 + zstd snapshots, SQLite Online Backup, sub-second rollback |
+| `crates/core-snapshot` | Incremental BLAKE3 + zstd snapshots, SQLite online backup, and workspace rewind |
 | `crates/core-mcp` | Stdio JSON-RPC proxy and `tools/list` schema-drift blocker |
 | `crates/core-sandbox` | Windows Restricted Token + Job Object, Linux Landlock, macOS Seatbelt |
 | `crates/core-supervisor` | Process tree containment, loopback LLM forwarder detection, runtime env injection |
-| `crates/core-ipc` | Peer-PID and 256-bit-token Named Pipe / Unix socket IPC + universal `PreToolUse` evaluator |
+| `crates/core-ipc` | Local communication over named pipes or Unix sockets and `PreToolUse` checks |
 | `crates/core-store` | SQLite WAL Flight Recorder storage for sessions, turns, HTTP/MCP traffic, host rules, checkpoints |
 
 </details>
 
 <h2 id="limitations">Limitations</h2>
 
-- **Not a VM:** `--sandbox` uses native OS containment (Windows Restricted Tokens + Job Objects, Linux Landlock, macOS Seatbelt). An intentionally adversarial binary ignoring `HTTP_PROXY` over raw sockets on unblocked ports is outside `v0.1` scope; keep normal `git` commits alongside AgentGuard.
-- **Pinned-TLS trade-off:** Certificate-pinned binaries stay protected against blocked or unapproved domains at `CONNECT` time (`TlsPinnedL4Fallback`), but HTTP verbs and bodies inside L4 passthrough tunnels are opaque.
-- **GUI IDE edits vs wrapped CLI runs:** `agentguard run` supervises CLI processes directly. Standalone saves inside GUI editors (Cursor, VS Code, Antigravity IDE) rely on `agentguard mcp wrap` and `agentguard hook install`.
-- **Unsigned preview binaries:** `v0.1` release builds are not OS code-signed yet; verify `SHA256SUMS.txt` or GitHub build provenance via the [Install](#install) section.
+- **Network coverage.** Traffic that bypasses the proxy is outside its inspection scope. With TLS passthrough, AgentGuard can apply destination rules at `CONNECT` time but cannot inspect the HTTP method or body inside the tunnel.
+- **Process scope.** `--sandbox` adds platform-specific controls using Windows restricted tokens and Job Objects, Linux Landlock, or macOS Seatbelt. A supervised CLI does not put other applications in the sandbox.
+- **Recovery scope.** Rewind can change files edited outside the agent session. It does not restore external services or guarantee a snapshot of every local file. Keep independent backups.
+- **Release verification.** Preview binaries are unsigned. Check release checksums or GitHub build provenance using the [installation instructions](#install).
 
-See [THREAT_MODEL.md](THREAT_MODEL.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md) for exact `v0.1.0` guarantees and security reporting.
+Read the [threat model](THREAT_MODEL.md) for design assumptions, the [security policy](SECURITY.md) for private reporting, and the [changelog](CHANGELOG.md) for version-specific fixes.
 
 <h2 id="uninstall">Uninstall</h2>
 
-AgentGuard runs strictly in userspace (`~/.agentguard`) without system services or kernel drivers. Full clean exit takes 4 commands:
+Before removing AgentGuard, stop active sessions and save any checkpoints or configuration backups you want to keep.
 
-1. Unwrap any modified stdio MCP configs:
-   ```sh
-   agentguard mcp unwrap
-   ```
-2. Remove workspace `PreToolUse` hooks if you installed them (`.claude/settings.local.json` and/or `.agents/hooks.json`).
+1. Run `agentguard mcp unwrap --config .cursor/mcp.json` for each modified config, substituting its path. Use `agentguard mcp unwrap` to process all discovered configs.
+2. Remove only the AgentGuard hook entries from `.claude/settings.local.json` or `.agents/hooks.json` in each workspace where you installed them.
 3. *(Optional, only if you explicitly ran `trust-ca`)* Remove the local CA from your OS trust store:
    ```sh
    agentguard untrust-ca
    ```
-4. Delete `~/.agentguard` and the installed binaries (`~/.local/bin/agentguard*` on macOS/Linux, or `%LOCALAPPDATA%\AgentGuard` on Windows).
+4. Remove the installed binaries from `~/.local/bin` on macOS/Linux or `%LOCALAPPDATA%\AgentGuard\bin` on Windows. Deleting `~/.agentguard` also removes local history, snapshots, and MCP configuration backups.
 
 ## Community feedback
 
