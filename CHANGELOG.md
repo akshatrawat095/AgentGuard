@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [0.1.3] - 2026-12-14
 
 ### Fixed
+- Concurrent snapshots of identical content now use separate temporary files. File capture errors stop checkpoint creation instead of silently omitting a file.
 - Rewind now checks that the checkpoint belongs to the selected workspace before changing files.
 - Rewind preserves SQLite databases missing from a checkpoint, including skipped and newly created databases, and leaves live databases larger than 50 MiB untouched.
 - Live SQLite restores now use SQLite's backup API so idle connections see restored rows. If a writer blocks the restore, finish the transaction and retry the same checkpoint.

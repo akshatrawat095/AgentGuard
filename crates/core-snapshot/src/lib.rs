@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use core_store::Store;
 use dashmap::DashSet;
@@ -13,6 +13,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 
 const DEFAULT_DB_CAP_BYTES: u64 = 50 * 1024 * 1024;
 const SYNC_SQLITE_DEADLINE_MS: u64 = 60;
@@ -142,7 +143,7 @@ impl SnapshotEngine {
             if is_sqlite_sidecar(&abs) {
                 continue;
             }
-            if let Ok(Some((meta, _))) = capture_file(&abs, &self.blobs_dir, true) {
+            if let Some((meta, _)) = capture_file(&abs, &self.blobs_dir, true)? {
                 guard.insert(abs, meta);
             }
         }
@@ -249,7 +250,7 @@ impl SnapshotEngine {
                     }
                     continue;
                 }
-                if let Ok(Some((meta, hashed))) = capture_file(&abs, &self.blobs_dir, false) {
+                if let Some((meta, hashed)) = capture_file(&abs, &self.blobs_dir, false)? {
                     if hashed {
                         files_hashed += 1;
                     }
@@ -709,11 +710,7 @@ fn require_no_pending_journal(db_path: &Path) -> Result<()> {
 /// Commit through SQLite so open connections see the restored pages through
 /// the same WAL. Dropping an unfinished backup rolls back its transaction.
 fn restore_live_database(db: &Path, blobs_dir: &Path, bytes: &[u8]) -> Result<()> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = blobs_dir.join(format!("restore-{}-{stamp}.sqlite", std::process::id()));
+    let tmp = blobs_dir.join(format!("restore-{}.sqlite", Uuid::new_v4()));
     let mut file = File::create_new(&tmp)?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
@@ -802,11 +799,7 @@ fn sqlite_online_backup(
     src.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
         .map_err(|e| e.to_string())?;
 
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp_path = std::env::temp_dir().join(format!("ag-sqlbak-{stamp}.sqlite"));
+    let tmp_path = std::env::temp_dir().join(format!("ag-sqlbak-{}.sqlite", Uuid::new_v4()));
     let mut dst = Connection::open(&tmp_path).map_err(|e| e.to_string())?;
 
     {
@@ -870,18 +863,24 @@ fn write_blob_if_missing(blobs_dir: &Path, hash: &str, data: &[u8]) -> Result<bo
         std::fs::create_dir_all(parent)?;
     }
     let compressed = zstd::stream::encode_all(data, 3)?;
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
+    // Multiple sessions can capture identical content at once. Only the
+    // completed blob is shared, never the staging file.
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut f = File::create_new(&tmp)?;
+    let result = (|| -> Result<bool> {
         f.write_all(&compressed)?;
         f.sync_all()?;
+        drop(f);
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => Ok(true),
+            Err(_) if path.is_file() => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = std::fs::remove_file(tmp);
     }
-    std::fs::rename(tmp, path)?;
-    Ok(true)
+    result
 }
 
 fn read_blob(blobs_dir: &Path, hash: &str) -> Result<Vec<u8>> {
@@ -974,6 +973,26 @@ fn rel_string(workspace: &Path, abs: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_snapshots_can_store_the_same_blob() {
+        let dir = std::env::temp_dir().join(format!("ag-blob-{}", core_store::now_ms()));
+        let data = vec![42; 256 * 1024];
+        let hash = blake3::hash(&data).to_hex().to_string();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    write_blob_if_missing(&dir, &hash, &data).unwrap();
+                    assert_eq!(read_blob(&dir, &hash).unwrap(), data);
+                });
+            }
+        });
+        let parent = blob_path(&dir, &hash).parent().unwrap().to_owned();
+        assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn busy_writer_blocks_rewind_before_source_changes_and_allows_retry() {
