@@ -16,7 +16,7 @@
   </p>
   <p>
     <a href="https://github.com/akshatrawat095/AgentGuard/discussions/1"><img src="https://img.shields.io/badge/Give_feedback_on_GitHub-1F6A71?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Give feedback on GitHub" /></a>
-    <a href="https://agentguard-feedback.brainyebony64.chatgpt.site/"><img src="https://img.shields.io/badge/30_second_survey-38261E?style=for-the-badge" alt="Take the optional 30-second survey without signing in" /></a>
+    <a href="https://agentguard-community.vercel.app/"><img src="https://img.shields.io/badge/30_second_survey-38261E?style=for-the-badge" alt="Take the optional 30-second survey without signing in" /></a>
   </p>
   <p>
     <a href="#install">Install</a> &nbsp;·&nbsp;
@@ -314,9 +314,9 @@ AgentGuard runs strictly in userspace (`~/.agentguard`) without system services 
 
 Would you use AgentGuard again? [Share a public review](https://github.com/akshatrawat095/AgentGuard/discussions/1), [suggest a feature](https://github.com/akshatrawat095/AgentGuard/discussions/categories/ideas), or [ask a question](https://github.com/akshatrawat095/AgentGuard/discussions/categories/q-a). For security concerns, follow the [private reporting instructions](SECURITY.md).
 
-The [optional survey](https://agentguard-feedback.brainyebony64.chatgpt.site/) requires no login. It saves only aggregate answer counts. The host may process request logs. [View survey results](https://agentguard-feedback.brainyebony64.chatgpt.site/#results).
+The [optional survey](https://agentguard-community.vercel.app/) requires no login. It saves only aggregate answer counts. The host may process request logs. [View survey results](https://agentguard-community.vercel.app/#results).
 
-[Release download statistics](https://agentguard-feedback.brainyebony64.chatgpt.site/#downloads) include repeat downloads and automated checks. They cannot measure unique users. Each [daily GitHub Actions run](https://github.com/akshatrawat095/AgentGuard/actions/workflows/downloads.yml) records a snapshot by release and operating system.
+[Release download statistics](https://agentguard-community.vercel.app/#downloads) include repeat downloads and automated checks. They cannot measure unique users. Each [daily GitHub Actions run](https://github.com/akshatrawat095/AgentGuard/actions/workflows/downloads.yml) records a snapshot by release and operating system.
 
 ## License
 
