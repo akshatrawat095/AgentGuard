@@ -1,0 +1,56 @@
+name: Download statistics
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  downloads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Count published release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+
+          platforms = ("windows", "macos", "linux")
+          rows = []
+          totals = [0, 0, 0]
+          with open("releases.json") as source:
+              for page in json.load(source):
+                  for release in page:
+                      if release["draft"]:
+                          continue
+                      counts = [0, 0, 0]
+                      for asset in release["assets"]:
+                          name = asset["name"]
+                          if not name.endswith((".zip", ".tar.gz")):
+                              continue
+                          for i, platform in enumerate(platforms):
+                              if f"-{platform}-" in name:
+                                  counts[i] += asset["download_count"]
+                                  totals[i] += asset["download_count"]
+                                  break
+                      rows.append((release["tag_name"], counts))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("## AgentGuard archive downloads", file=out)
+              print(datetime.now(timezone.utc).strftime("Snapshot taken %Y-%m-%d at %H:%M UTC"), file=out)
+              print("\n| Release | Windows | macOS | Linux | Total |", file=out)
+              print("|:--|--:|--:|--:|--:|", file=out)
+              for tag, counts in rows + [("**All releases**", totals)]:
+                  print("", tag, *counts, sum(counts), "", sep=" | ", file=out)
+              print("\nCumulative downloads include automated checks and repeat downloads. Checksums are excluded. These counts do not measure unique users.", file=out)
+          print(f"{sum(totals)} archive downloads across {len(rows)} releases")
+          PY
