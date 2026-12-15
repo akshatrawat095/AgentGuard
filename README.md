@@ -14,6 +14,9 @@
     <img src="https://img.shields.io/badge/OS%20CA%20Edits-Zero%20Required-1F6A71?style=flat-square&labelColor=2B1C15" alt="Zero OS trust store edits required" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4D352A?style=flat-square&labelColor=2B1C15" alt="MIT License" /></a>
   </p>
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/akshatrawat095-agentguard-k2hguh?v=fafc79a21d8a978c14a43d84e28fca61)](https://m8ven.ai/mcp/akshatrawat095-agentguard-k2hguh?s=readme)
+
   <p>
     <a href="https://github.com/akshatrawat095/AgentGuard/discussions/1"><img src="https://img.shields.io/badge/Give_feedback_on_GitHub-1F6A71?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="Give feedback on GitHub" /></a>
     <a href="https://agentguard-community.vercel.app/"><img src="https://img.shields.io/badge/30_second_survey-38261E?style=for-the-badge" alt="Take the optional 30-second survey without signing in" /></a>
