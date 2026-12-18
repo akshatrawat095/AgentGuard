@@ -1,5 +1,9 @@
 [package]
-name = "core-mcp"
+name = "agentguard-mcp"
+description = "MCP message forwarding and tool schema checks for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

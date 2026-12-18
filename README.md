@@ -38,7 +38,7 @@
 </p>
 
 <p align="center">
-  <sub>Recorded on Windows with the <a href="#self-test">Python self-test</a> and a dummy key. The capture is cropped and captioned, with the network address hidden.</sub>
+  <sub>Recorded on Windows with the <a href="#self-test">Python self-test</a> and a dummy key. The 68 ms rewind shown here restored one source file and a small SQLite database. Larger workspaces take longer. The capture is cropped and captioned, with the network address hidden.</sub>
 </p>
 
 ---
@@ -103,7 +103,7 @@ irm https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/ins
 curl -fsSL https://raw.githubusercontent.com/akshatrawat095/AgentGuard/main/scripts/install.sh | sh
 ```
 
-The [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/506182) is pending. For now, use the Windows script or download the ZIP for your architecture.
+Check the [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/506182) for availability. You can also use the Windows script or download the ZIP for your architecture.
 
 <details>
 <summary>Verify release checksums &amp; GitHub build provenance</summary>
@@ -128,6 +128,15 @@ agentguard run -- python my_agent.py
 ```
 
 For a terminal-only session, use `agentguard run --interactive --no-ui -- codex`. For optional OS sandboxing, add `--sandbox` before `--`. To mask eligible untracked `.env*` files on disk during a session, add `--strict-env-mask`.
+
+The [local 0.1.4 build](docs/local-0.1.4.md) adds time limits, managed policy revisions, exclusive sessions, usage reporting and recovery previews. These commands require the development CLI. Try the [offline recovery demo](scripts/recovery_demo.py) in a disposable workspace with `python scripts/recovery_demo.py target/debug/agentguard.exe` on Windows.
+
+```sh
+agentguard run --exclusive --max-seconds 900 -- codex
+agentguard preview
+agentguard preview 1
+agentguard preview --activity
+```
 
 ```sh
 # Inspect sessions, rules, and available checkpoints
@@ -244,9 +253,9 @@ The installer provides `agentguard`. Any shortcut such as `codex-guarded` needs 
 
 | Integration | What AgentGuard can configure | Coverage limits |
 | :--- | :--- | :--- |
-| Cursor | Wrap stdio MCP servers in `.cursor/mcp.json` or `~/.cursor/mcp.json` | No Cursor hook installer. Only wrapped server traffic goes through the MCP monitor. |
+| Cursor | Wrap stdio MCP servers in `.cursor/mcp.json` or `~/.cursor/mcp.json` | Only wrapped server traffic goes through the MCP monitor. The [local 0.1.4 build](docs/local-0.1.4.md) also includes an experimental pre-tool hook. |
 | Antigravity IDE | Wrap compatible stdio MCP servers and install a workspace `PreToolUse` hook | The hook checks tool calls that the IDE passes to it. |
-| VS Code and the Codex IDE extension | Run a supervised CLI in the integrated terminal | No dedicated AgentGuard integration for the editor or extension. |
+| VS Code | Run a CLI in the integrated terminal. The [local 0.1.4 extension](extensions/vscode/README.md) adds a launcher, checkpoint history, rewind previews and text comparisons. | Only the launched CLI is supervised. Other extensions, including Codex Chat, are separate. |
 
 MCP wrapping and hooks do not intercept ordinary editor saves. A checkpoint can still include changes made by an editor in the same workspace during a supervised session.
 
@@ -269,6 +278,8 @@ agentguard mcp wrap --config .cursor/mcp.json
 ```
 
 AgentGuard wraps entries with a `command` in `mcpServers`, including Claude’s nested `projects.*.mcpServers`. Restart the affected server so it launches through AgentGuard. The wrapper checks tool descriptions and input schemas for changes during the session. To undo the change, run `agentguard mcp unwrap --config .cursor/mcp.json`.
+
+With the local 0.1.4 CLI, select `--config .vscode/mcp.json` explicitly to wrap or unwrap VS Code's local stdio entries under `servers`. This requires strict JSON. Remote entries are left alone. VS Code files are excluded from automatic discovery.
 
 Without `--config`, both `wrap` and `unwrap` process **all discovered configuration files**. These include `.mcp.json`, `~/.claude.json`, the Cursor paths above, `~/.gemini/config/mcp_config.json`, and `~/.gemini/antigravity/mcp_config.json`.
 
@@ -306,7 +317,7 @@ cd ../..
 # 2. Compile CLI + Desktop UI
 cargo build --release --workspace
 # Headless Linux CLI-only build:
-# cargo build --release -p app-cli --no-default-features
+# cargo build --release -p agentguard-cli --no-default-features
 
 # 3. Install binaries to PATH
 ./scripts/install.sh      # macOS / Linux

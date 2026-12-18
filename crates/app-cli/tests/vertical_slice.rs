@@ -550,6 +550,27 @@ async fn day_3_multi_runtime_and_windows_whitespace_smoke_gate() {
 }
 
 #[tokio::test]
+async fn session_deadline_cancels_a_running_sandbox() {
+    let _guard = TEST_LOCK.lock().await;
+    let root = std::env::temp_dir().join(format!("ag-budget-{}", core_store::now_ms()));
+    let ws = root.join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut run = Command::new(env!("CARGO_BIN_EXE_agentguard"));
+    run.current_dir(&ws)
+        .env("AGENTGUARD_HOME", &root)
+        .args(["run", "--sandbox", "--no-ui", "--max-seconds", "1", "--"]);
+    #[cfg(windows)]
+    run.args(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 15"]);
+    #[cfg(unix)]
+    run.args(["sleep", "15"]);
+    let start = std::time::Instant::now();
+    let output = run.output().unwrap();
+    assert_eq!(output.status.code(), Some(124), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(start.elapsed().as_secs() < 12, "cancellation waited for the child");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn cli_binary_sandbox_and_hook_smoke() {
     use std::io::Write;
     use std::process::Stdio;
@@ -559,6 +580,7 @@ async fn cli_binary_sandbox_and_hook_smoke() {
     let root = std::env::temp_dir().join(format!("ag-bin-smoke-{}", core_store::now_ms()));
     let ws = root.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("sample text.txt"), "original").unwrap();
 
     #[cfg(windows)]
     let ep = format!(r"\\.\pipe\ag-bin-smoke-{}", std::process::id());
@@ -610,6 +632,33 @@ async fn cli_binary_sandbox_and_hook_smoke() {
         .unwrap();
     assert!(cp_out.status.success());
     assert!(String::from_utf8_lossy(&cp_out.stdout).contains("session_start"));
+
+    let preview = |args: &[&str]| {
+        let output = Command::new(bin)
+            .args(["preview", "--json"])
+            .args(args)
+            .current_dir(&ws)
+            .env("AGENTGUARD_HOME", &root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let history = preview(&[]);
+    let activity = preview(&["--activity"]);
+    assert_eq!(activity[0]["session"]["id"], history[0]["session_id"]);
+    assert!(activity[0].get("http_calls").is_none());
+    let id = history[0]["id"].as_i64().unwrap().to_string();
+    assert!(history[0].get("manifest_json").is_none());
+    std::fs::write(ws.join("sample text.txt"), "my edit").unwrap();
+    std::fs::write(ws.join("new.txt"), "new file").unwrap();
+    let plan = preview(&[&id]);
+    assert_eq!(plan["replace"], serde_json::json!(["sample text.txt"]));
+    assert_eq!(plan["remove"], serde_json::json!(["new.txt"]));
+    assert_eq!(preview(&[&id, "--file", "sample text.txt"]), "original");
+    assert_eq!(preview(&[]), history);
+    assert_eq!(std::fs::read_to_string(ws.join("sample text.txt")).unwrap(), "my edit");
+    assert!(ws.join("new.txt").exists());
 
     let mut hook_child = Command::new(bin)
         .args(["hook", "check"])

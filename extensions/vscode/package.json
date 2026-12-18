@@ -1,0 +1,77 @@
+{
+  "name": "agentguard-local",
+  "displayName": "AgentGuard — Sessions & Recovery",
+  "description": "Launch supervised coding CLIs and preview workspace recovery from local AgentGuard checkpoints.",
+  "publisher": "akshatrawat095",
+  "version": "0.1.4",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/akshatrawat095/AgentGuard.git" },
+  "engines": { "vscode": "^1.92.0" },
+  "categories": ["Other"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false },
+    "virtualWorkspaces": { "supported": false }
+  },
+  "extensionKind": ["workspace"],
+  "scripts": { "test": "node --test test/*.test.js" },
+  "contributes": {
+    "commands": [
+      { "command": "agentguardLocal.setup", "title": "Review Setup", "category": "AgentGuard" },
+      { "command": "agentguardLocal.start", "title": "Start Supervised CLI", "category": "AgentGuard", "icon": "$(play)" },
+      { "command": "agentguardLocal.refresh", "title": "Refresh Checkpoints", "category": "AgentGuard", "icon": "$(refresh)" },
+      { "command": "agentguardLocal.doctor", "title": "Run Diagnostics", "category": "AgentGuard", "icon": "$(pulse)" },
+      { "command": "agentguardLocal.preview", "title": "Preview Rewind", "category": "AgentGuard" },
+      { "command": "agentguardLocal.diff", "title": "Compare Checkpoint File", "category": "AgentGuard" },
+      { "command": "agentguardLocal.recover", "title": "Reverse Edits Between Checkpoints", "category": "AgentGuard" },
+      { "command": "agentguardLocal.activity", "title": "Review Sessions and Overlaps", "category": "AgentGuard", "icon": "$(history)" },
+      { "command": "agentguardLocal.statement", "title": "Compare Local Billing Statement", "category": "AgentGuard" },
+      { "command": "agentguardLocal.verify", "title": "Run Build or Test Task", "category": "AgentGuard" },
+      { "command": "agentguardLocal.evidence", "title": "Verify Workspace or Review Last Run", "category": "AgentGuard" }
+    ],
+    "configuration": {
+      "title": "AgentGuard",
+      "properties": {
+        "agentguardLocal.editorApprovals": {
+          "type": "boolean", "scope": "machine", "default": false,
+          "description": "Ask in VS Code instead of the terminal for new supervised sessions. A disconnected approval channel blocks pending requests."
+        },
+        "agentguardLocal.maxSeconds": {
+          "type": "integer", "scope": "machine", "default": 0, "minimum": 0, "maximum": 86400,
+          "description": "Stop launched CLI tasks after this many seconds. Zero disables the timer."
+        },
+        "agentguardLocal.policyFile": {
+          "type": "string", "scope": "machine", "default": "",
+          "description": "Absolute path to a reviewed policy JSON file. Write scopes require a compatible installed hook."
+        },
+        "agentguardLocal.sandbox": {
+          "type": "boolean", "scope": "machine", "default": false,
+          "description": "Request AgentGuard's platform sandbox for launched CLI sessions."
+        },
+        "agentguardLocal.executable": {
+          "type": "string", "scope": "machine", "default": "",
+          "description": "Absolute path to the AgentGuard CLI. Leave empty to search PATH."
+        }
+      }
+    },
+    "views": { "explorer": [{ "id": "agentguardLocal.history", "name": "AgentGuard · Checkpoints" }] },
+    "viewsWelcome": [{
+      "view": "agentguardLocal.history",
+      "contents": "Open a trusted folder and launch a CLI through AgentGuard. Only that CLI is supervised.\n[Review Setup](command:agentguardLocal.setup)\n[Start Supervised CLI](command:agentguardLocal.start)\n[Run Diagnostics](command:agentguardLocal.doctor)"
+    }],
+    "menus": {
+      "view/title": [
+        { "command": "agentguardLocal.setup", "when": "view == agentguardLocal.history" },
+        { "command": "agentguardLocal.evidence", "when": "view == agentguardLocal.history" },
+        { "command": "agentguardLocal.activity", "when": "view == agentguardLocal.history", "group": "navigation@4" },
+        { "command": "agentguardLocal.recover", "when": "view == agentguardLocal.history" },
+        { "command": "agentguardLocal.diff", "when": "view == agentguardLocal.history" },
+        { "command": "agentguardLocal.verify", "when": "view == agentguardLocal.history" },
+        { "command": "agentguardLocal.start", "when": "view == agentguardLocal.history", "group": "navigation@1" },
+        { "command": "agentguardLocal.doctor", "when": "view == agentguardLocal.history", "group": "navigation@2" },
+        { "command": "agentguardLocal.refresh", "when": "view == agentguardLocal.history", "group": "navigation@3" }
+      ]
+    }
+  }
+}

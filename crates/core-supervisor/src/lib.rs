@@ -288,19 +288,15 @@ impl SupervisedChild {
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
         let status = match &mut self.inner {
             SupervisedInner::Standard(c) => c.wait().await?,
-            SupervisedInner::Contained(arc) => {
-                let arc = arc.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = arc.lock().expect("contained lock poisoned");
-                    guard
-                        .as_mut()
-                        .expect("contained process missing")
-                        .wait()
-                        .map_err(SupervisorError::from)
-                })
-                .await
-                .map_err(|e| SupervisorError::Os(e.to_string()))??
-            }
+            // Keep the handle available for cancellation while we wait.
+            SupervisedInner::Contained(arc) => loop {
+                let status = arc.lock().expect("contained lock poisoned")
+                    .as_mut().expect("contained process missing").try_wait()?;
+                if let Some(status) = status {
+                    break status;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            },
         };
         self.tracker.unregister(&self.session_id);
         Ok(status)
@@ -441,6 +437,10 @@ pub fn build_injected_env(cfg: &LaunchConfig, shim_path: Option<&Path>) -> HashM
     for (k, v) in &cfg.extra_env {
         env.insert(k.clone(), v.clone());
     }
+    // Editor handshakes, billing admin credentials and release secrets belong to the parent.
+    env.retain(|name, _| !["AGENTGUARD_EDITOR_KEYS", "OPENAI_ADMIN_KEY",
+        "ANTHROPIC_ADMIN_API_KEY", "CARGO_REGISTRY_TOKEN", "HOMEBREW_TAP_TOKEN",
+        "WINGET_TOKEN"].iter().any(|key| name.eq_ignore_ascii_case(key)));
     env
 }
 
@@ -826,9 +826,10 @@ mod tests {
             proxy_addr: "127.0.0.1:49999".parse().unwrap(),
             ca_cert_path: root_pem,
             env_overrides: HashMap::new(),
-            extra_env: HashMap::new(),
+            extra_env: HashMap::from([("openai_admin_key".into(), "fixture".into())]),
         };
         let env = build_injected_env(&cfg, None);
+        assert!(!env.contains_key("openai_admin_key"));
         assert_eq!(
             env.get("SSL_CERT_FILE").unwrap(),
             &bundle_pem.to_string_lossy().into_owned()

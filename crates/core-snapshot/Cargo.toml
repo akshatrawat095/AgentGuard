@@ -1,5 +1,9 @@
 [package]
-name = "core-snapshot"
+name = "agentguard-snapshot"
+description = "Incremental workspace snapshots and rollback for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

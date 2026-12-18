@@ -480,6 +480,27 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Keep full file manifests out of editor polling responses.
+    pub fn workspace_history(&self, workspace: &Path) -> Result<Vec<WorkspaceCheckpoint>> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.label, c.ts, s.agent, s.id, s.status
+             FROM checkpoints c JOIN sessions s ON s.id = c.session_id
+             WHERE s.workspace = ?1 ORDER BY c.id DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([workspace.to_string_lossy().as_ref()], |row| {
+            Ok(WorkspaceCheckpoint {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                ts: row.get(2)?,
+                agent: row.get(3)?,
+                session_id: row.get(4)?,
+                status: row.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn list_checkpoints(&self, session_id: Option<&str>, limit: usize) -> Result<Vec<CheckpointRecord>> {
         let conn = self.conn.lock().expect("store lock poisoned");
         let mut out = Vec::new();
@@ -623,6 +644,27 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Streaming totals are cumulative. Duplicate frames must not be summed.
+    pub fn record_token_total(&self, turn: i64, total: i64) -> Result<()> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        conn.execute(
+            "INSERT INTO turn_usage (turn_id, tokens) VALUES (?1, ?2)
+             ON CONFLICT(turn_id) DO UPDATE SET tokens = MAX(tokens, excluded.tokens)",
+            params![turn, total],
+        )?;
+        Ok(())
+    }
+
+    pub fn reported_usage(&self, session: &str) -> Result<(Option<i64>, i64)> {
+        let conn = self.conn.lock().expect("store lock poisoned");
+        Ok(conn.query_row(
+            "SELECT SUM(u.tokens), COUNT(*) FROM turns t
+             JOIN turn_usage u ON t.id = u.turn_id WHERE t.session_id = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     pub fn count_http_calls(&self, session_id: &str) -> Result<usize> {
@@ -881,6 +923,11 @@ fn init_schema(conn: &Connection) -> Result<()> {
             tools_json TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS turn_usage (
+            turn_id INTEGER PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+            tokens INTEGER NOT NULL CHECK(tokens >= 0)
+        );
+
         CREATE TABLE IF NOT EXISTS http_calls (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,
@@ -975,4 +1022,14 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WorkspaceCheckpoint {
+    pub id: i64,
+    pub label: String,
+    pub ts: i64,
+    pub agent: String,
+    pub session_id: String,
+    pub status: String,
 }

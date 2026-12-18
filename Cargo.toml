@@ -14,18 +14,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/akshatrawat095/AgentGuard"
 
 [workspace.dependencies]
-core-store = { path = "crates/core-store" }
-core-vault = { path = "crates/core-vault" }
-core-snapshot = { path = "crates/core-snapshot" }
-core-mcp = { path = "crates/core-mcp" }
-core-proxy = { path = "crates/core-proxy" }
-core-sandbox = { path = "crates/core-sandbox" }
-core-supervisor = { path = "crates/core-supervisor" }
-core-ipc = { path = "crates/core-ipc" }
+core-store = { package = "agentguard-store", version = "=0.1.4", path = "crates/core-store" }
+core-vault = { package = "agentguard-vault", version = "=0.1.4", path = "crates/core-vault" }
+core-snapshot = { package = "agentguard-snapshot", version = "=0.1.4", path = "crates/core-snapshot" }
+core-mcp = { package = "agentguard-mcp", version = "=0.1.4", path = "crates/core-mcp" }
+core-proxy = { package = "agentguard-proxy", version = "=0.1.4", path = "crates/core-proxy" }
+core-sandbox = { package = "agentguard-sandbox", version = "=0.1.4", path = "crates/core-sandbox" }
+core-supervisor = { package = "agentguard-supervisor", version = "=0.1.4", path = "crates/core-supervisor" }
+core-ipc = { package = "agentguard-ipc", version = "=0.1.4", path = "crates/core-ipc" }
 
 tokio = { version = "1.54", features = ["full"] }
 hyper = { version = "1.12", features = ["full"] }
@@ -40,7 +42,7 @@ rustls-native-certs = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "stream", "__rustls-tls"] }
 tower-service = "0.3"
-rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 blake3 = "1.8"
 zstd = "0.13"
 notify = "9.0"

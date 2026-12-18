@@ -1,5 +1,9 @@
 [package]
-name = "app-cli"
+name = "agentguard-cli"
+description = "Run AI coding agents with traffic controls and workspace checkpoints"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 
@@ -12,6 +16,7 @@ default = ["tray"]
 tray = ["dep:tao", "dep:tray-icon"]
 
 [dependencies]
+blake3.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 core-ipc.workspace = true

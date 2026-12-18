@@ -1,5 +1,9 @@
 [package]
-name = "core-supervisor"
+name = "agentguard-supervisor"
+description = "Process supervision and runtime configuration for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

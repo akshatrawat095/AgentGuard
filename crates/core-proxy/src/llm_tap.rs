@@ -201,10 +201,25 @@ impl SseTurnTap {
         tail
     }
 
+    fn observe_usage(&self, value: &Value) {
+        let payload = value.get("response").unwrap_or(value);
+        let usage = payload.get("usage").unwrap_or(&Value::Null);
+        let total = usage.get("total_tokens").and_then(Value::as_u64)
+            .or_else(|| payload.get("usageMetadata")?.get("totalTokenCount")?.as_u64())
+            .or_else(|| usage.get("input_tokens")?.as_u64()?.checked_add(usage.get("output_tokens")?.as_u64()?))
+            .or_else(|| value.get("prompt_eval_count")?.as_u64()?.checked_add(value.get("eval_count")?.as_u64()?));
+        if let Some(count) = total.and_then(|v| i64::try_from(v).ok()) {
+            if let Err(err) = self.store.record_token_total(self.turn_id, count) {
+                tracing::warn!("could not record reported token count: {err}");
+            }
+        }
+    }
+
     fn inspect_ndjson_line(&mut self, line: &[u8]) -> (bool, bool) {
         let Ok(val) = serde_json::from_slice::<Value>(line) else {
             return (false, self.has_mutating_tool());
         };
+        self.observe_usage(&val);
         if let Some(tcs) = val
             .get("message")
             .and_then(|m| m.get("tool_calls"))
@@ -258,6 +273,7 @@ impl SseTurnTap {
         );
 
         if let Ok(val) = serde_json::from_str::<Value>(&data) {
+            self.observe_usage(&val);
             let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if matches!(ev_type, "message_stop" | "response.completed") {
                 is_terminator = true;
@@ -497,6 +513,7 @@ pub fn tap_json_turn_payload(
     );
 
     if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        tap.observe_usage(&val);
         // Anthropic non-streaming response
         if let Some(blocks) = val.get("content").and_then(|v| v.as_array()) {
             for b in blocks {
@@ -651,6 +668,25 @@ mod tests {
         }
         assert!(saw_snap);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_is_optional_and_deduplicated_across_stream_frames() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let sid = store.start_session("test", std::path::Path::new(".")).unwrap();
+        let first = store.start_turn(&sid, 1, "openai").unwrap();
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        let mut tap = SseTurnTap::new(first, 1, "openai", sid.clone(), store.clone(), None, tx.clone());
+        assert_eq!(store.reported_usage(&sid).unwrap(), (None, 0));
+        let frame = b"data: {\"response\":{\"usage\":{\"total_tokens\":42}}}\n\n";
+        tap.feed(frame);
+        tap.feed(frame);
+        tap.feed(b"data: {\"usage\":{\"total_tokens\":1}}\n\n");
+        assert_eq!(store.reported_usage(&sid).unwrap(), (Some(42), 1));
+        let next = store.start_turn(&sid, 2, "ollama").unwrap();
+        let mut tap = SseTurnTap::new(next, 2, "ollama", sid.clone(), store.clone(), None, tx);
+        tap.feed_ndjson(b"{\"prompt_eval_count\":3,\"eval_count\":5,\"done\":true}\n");
+        assert_eq!(store.reported_usage(&sid).unwrap(), (Some(50), 2));
     }
 
     #[test]

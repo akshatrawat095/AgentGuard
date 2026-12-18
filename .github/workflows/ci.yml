@@ -1,8 +1,14 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      stress:
+        description: Run the 100,000-file and 1,000-recovery checks on Ubuntu
+        type: boolean
+        default: false
   push:
-    branches: [main]
+    branches: [main, sakura, 'validation/**']
     paths-ignore:
       - "README.md"
       - "docs/**"
@@ -19,6 +25,7 @@ permissions:
 
 jobs:
   core-platforms:
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -33,7 +40,8 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout SHA-256 repository
+      - &checkout
+        name: Checkout SHA-256 repository
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -68,11 +76,97 @@ jobs:
           npm run build
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Check headless Linux CLI (no tray/GTK deps)
         if: matrix.target == 'linux-x64'
-        run: cargo check -p app-cli --no-default-features
+        run: cargo check -p agentguard-cli --no-default-features
+
+      - name: Test release automation
+        if: matrix.target == 'linux-x64'
+        run: python3 -m unittest discover -s scripts
+
+      - name: Test VS Code companion
+        run: node --test extensions/vscode/test/*.test.js
+        shell: bash
+
+      - name: Verify crates.io packages
+        if: matrix.target == 'linux-x64'
+        run: |
+          cargo package --workspace --exclude app-desktop --locked
+          python3 scripts/check_packages.py
 
       - name: Build release binaries
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Verify release CLI recovery, workspace locks, hooks and budgets
+        shell: bash
+        run: |
+          cli=target/release/agentguard
+          python_bin=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cli+=.exe
+            python_bin=python
+          fi
+          "$python_bin" scripts/recovery_demo.py "$cli"
+          "$python_bin" scripts/stress_local.py "$cli" mask
+          "$python_bin" scripts/stress_local.py "$cli" crash
+          "$python_bin" scripts/stress_local.py "$cli" parallel
+          "$python_bin" scripts/stress_local.py "$cli" cycles --count 20
+          "$python_bin" scripts/stress_local.py "$cli" files --count 1000
+          node extensions/vscode/test/exclusive.js "$cli"
+          node extensions/vscode/test/cursor.js "$cli"
+          node extensions/vscode/test/budget.js "$cli"
+
+      - name: Exercise large workspaces and repeated recovery
+        if: inputs.stress && matrix.target == 'linux-x64'
+        run: |
+          python3 scripts/stress_local.py target/release/agentguard cycles
+          python3 scripts/stress_local.py target/release/agentguard files
+
+  stability:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/sakura'
+    name: Five-hour stability (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 355
+    concurrency:
+      group: agentguard-soak-${{ github.ref }}-${{ matrix.os }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - *checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Linux CLI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libssl-dev pkg-config
+      - name: Build standalone release CLI
+        run: cargo build --locked --release -p agentguard-cli
+      - name: Check five hours of masking, status calls and final recovery
+        id: soak
+        shell: bash
+        timeout-minutes: 310
+        run: |
+          cli=target/release/agentguard
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cli+=.exe
+          else
+            # Keep the Unix socket path short on macOS.
+            export TMPDIR=/tmp
+          fi
+          python -B -u scripts/stress_local.py "$cli" soak --count 18000
+      - name: Report stability result
+        if: always()
+        shell: bash
+        env:
+          RESULT: ${{ steps.soak.outcome }}
+        run: |
+          echo "### $RUNNER_OS five-hour stability test" >> "$GITHUB_STEP_SUMMARY"
+          echo "Commit $GITHUB_SHA · Test outcome **$RESULT**" >> "$GITHUB_STEP_SUMMARY"
