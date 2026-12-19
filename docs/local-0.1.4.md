@@ -1,6 +1,6 @@
 # AgentGuard 0.1.4 local integration checklist
 
-Keep all development and testing local. This is a candidate version. The current public binaries remain at 0.1.3.
+These checks require the 0.1.4 CLI. Run `agentguard --version` first. The editor integrations are separate source builds. Use disposable workspaces for tests that modify files.
 
 See the [local test report](validation-0.1.4.md) for results, the live Codex example and open release checks.
 

@@ -4,7 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-### Local development
+## [0.1.4] - 2026-12-19
+
+### Recovery and session controls
 - Keep live strict masking sessions separate from orphan recovery. Preserve environment file line endings, refuse duplicate masked keys and restrict new vault files on Unix.
 - Update the bundled SQLite dependency. Capture small files concurrently, compare files in parallel during large previews and reuse safety checkpoint hashes during rewind.
 - Add single-file recovery proposals, overlap warnings, editor approvals, local statement comparison and Rust, Node.js and Python test summaries in VS Code.
@@ -15,6 +17,11 @@ All notable changes to this project will be documented in this file.
 - Allow sandbox cancellation while waiting for process exit.
 - Add `agentguard preview` to list workspace checkpoints and `agentguard preview <ID>` to inspect proposed changes before a rewind.
 - Add a local VS Code extension for supervised CLI tasks, workspace history, text comparisons and build or test task results.
+
+### Scope and limitations
+- The VS Code and experimental JetBrains extensions build separately from source. JetBrains supports history and previews only. The Cursor hook remains experimental.
+- Write limits apply to reported actions through compatible hooks. Usage budgets depend on provider reporting and cannot guarantee a billing cap.
+- Review the [validation report](docs/validation-0.1.4.md) for test coverage and limitations.
 
 ### Packaging
 - Prepare `agentguard-cli` and eight supporting libraries for crates.io. The executable remains `agentguard`. The desktop dashboard ships separately.
