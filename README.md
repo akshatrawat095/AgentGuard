@@ -91,6 +91,17 @@ agentguard --version
 
 On Apple Silicon, the tap includes the CLI and desktop console. On Linux x86_64, it installs the headless CLI. Use `agentguard run --interactive --no-ui -- codex` for terminal approvals, or use the script below if you want the Linux desktop console.
 
+### Cargo
+
+Install the [AgentGuard CLI from crates.io](https://crates.io/crates/agentguard-cli) with a Rust toolchain.
+
+```sh
+cargo install agentguard-cli --locked
+agentguard --version
+```
+
+For a headless CLI without tray support, add `--no-default-features`. The desktop console ships in the [release archives](https://github.com/akshatrawat095/AgentGuard/releases/latest).
+
 ### Install scripts
 
 ```powershell
