@@ -96,6 +96,23 @@ pub struct ContainedProcess {
 }
 
 impl ContainedProcess {
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        match &mut self.inner {
+            #[cfg(windows)]
+            PlatformProcess::Win { process_handle, .. } => win_impl::try_wait_process(process_handle),
+            #[cfg(unix)]
+            PlatformProcess::Unix { child, temp_profile } => {
+                let status = child.try_wait()?;
+                if status.is_some() {
+                    if let Some(p) = temp_profile.take() {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                Ok(status)
+            }
+        }
+    }
+
     pub fn wait(&mut self) -> Result<ExitStatus> {
         self.inner.wait()
     }
@@ -345,6 +362,15 @@ mod win_impl {
                     _job: job_guard,
                 },
             })
+        }
+    }
+
+    pub fn try_wait_process(handle: &OwnedHandle) -> Result<Option<ExitStatus>> {
+        use windows::Win32::Foundation::WAIT_TIMEOUT;
+        match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => wait_process(handle).map(Some),
+            _ => Err(SandboxError::Os("WaitForSingleObject failed".into())),
         }
     }
 

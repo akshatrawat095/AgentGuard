@@ -1,5 +1,9 @@
 [package]
-name = "core-vault"
+name = "agentguard-vault"
+description = "Scoped secret substitution and recovery for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

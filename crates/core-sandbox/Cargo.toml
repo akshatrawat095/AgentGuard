@@ -1,5 +1,9 @@
 [package]
-name = "core-sandbox"
+name = "agentguard-sandbox"
+description = "Platform-specific process restrictions for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

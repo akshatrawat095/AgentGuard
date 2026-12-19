@@ -23,6 +23,8 @@ pub enum VaultError {
     Crypto,
     #[error("refusing to mask git-tracked file {0}")]
     GitTrackedRefusal(PathBuf),
+    #[error("refusing to mask duplicate environment keys in {0}")]
+    DuplicateEnvKey(PathBuf),
 }
 
 pub type Result<T> = std::result::Result<T, VaultError>;
@@ -321,6 +323,19 @@ impl Vault {
     }
 }
 
+/// Hold this lock from before writing the recovery journal until restoration
+/// completes. The operating system drops the lock if the supervisor dies.
+pub fn claim_recovery(session_id: &str) -> Result<Option<File>> {
+    let path = recovery_path(session_id).with_extension("lock");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let file = File::options().create(true).write(true).truncate(false).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub fn restore_session_files(session_id: &str) -> Result<usize> {
     let rec_path = recovery_path(session_id);
     if !rec_path.exists() {
@@ -357,7 +372,8 @@ pub fn recover_pending_sessions() -> Result<usize> {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("enc") {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if restore_session_files(stem).is_ok() {
+                let Some(_claim) = claim_recovery(stem)? else { continue };
+                if restore_session_files(stem)? > 0 {
                     count += 1;
                 }
             }
@@ -582,29 +598,31 @@ fn apply_strict_file_mask(
         if !is_secret_env_filename(name) {
             continue;
         }
+        if path.is_symlink() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cannot mask a linked environment file").into());
+        }
         if !force_tracked && is_git_tracked(workspace, &path) {
             return Err(VaultError::GitTrackedRefusal(path));
         }
 
         let content = std::fs::read_to_string(&path)?;
         let mut masked_entries = BTreeMap::new();
-        let mut new_lines = Vec::new();
+        let mut masked = String::new();
 
-        for line in content.lines() {
+        for (line, ending) in lines_with_endings(&content) {
             if let Some((replaced, key, phantom, orig)) = replace_line_secret(line, &map) {
-                masked_entries.insert(key, (phantom, orig));
-                new_lines.push(replaced);
+                if masked_entries.insert(key, (phantom, orig)).is_some() {
+                    return Err(VaultError::DuplicateEnvKey(path));
+                }
+                masked.push_str(&replaced);
             } else {
-                new_lines.push(line.to_string());
+                masked.push_str(line);
             }
+            masked.push_str(ending);
         }
 
         if !masked_entries.is_empty() {
-            let mut joined = new_lines.join("\n");
-            if content.ends_with('\n') {
-                joined.push('\n');
-            }
-            pending_writes.push((path.clone(), joined.into_bytes()));
+            pending_writes.push((path.clone(), masked.into_bytes()));
             backups.push(MaskedFileBackup {
                 path: path.clone(),
                 entries: masked_entries,
@@ -662,14 +680,21 @@ fn replace_line_secret(
     ))
 }
 
+fn lines_with_endings(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split_inclusive('\n').map(|s| {
+        let line = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(s);
+        (line, &s[line.len()..])
+    })
+}
+
 /// Key-level merge restore: only reverts lines whose current value still equals
 /// the phantom token we wrote, preserving any edits or new keys added during the session.
 pub fn key_level_merge_restore(
     current: &str,
     entries: &BTreeMap<String, (String, String)>,
 ) -> String {
-    let mut out = Vec::new();
-    for line in current.lines() {
+    let mut out = String::new();
+    for (line, ending) in lines_with_endings(current) {
         if let Some(eq_idx) = line.find('=') {
             let lhs = &line[..eq_idx];
             let key = lhs
@@ -680,18 +705,15 @@ pub fn key_level_merge_restore(
             let rhs = line[eq_idx + 1..].trim();
             if let Some((phantom, orig_rhs)) = entries.get(key) {
                 if rhs == phantom {
-                    out.push(format!("{lhs}={orig_rhs}"));
+                    out.push_str(&format!("{lhs}={orig_rhs}{ending}"));
                     continue;
                 }
             }
         }
-        out.push(line.to_string());
+        out.push_str(line);
+        out.push_str(ending);
     }
-    let mut joined = out.join("\n");
-    if current.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
+    out
 }
 
 fn is_git_tracked(workspace: &Path, file: &Path) -> bool {
@@ -713,6 +735,10 @@ fn recovery_path(session_id: &str) -> PathBuf {
 
 fn load_or_create_master_key() -> Result<Zeroizing<[u8; 32]>> {
     let key_path = core_store::vault_dir().join("master.key");
+    std::fs::create_dir_all(core_store::vault_dir())?;
+    let guard = File::options().create(true).write(true).truncate(false)
+        .open(key_path.with_extension("lock"))?;
+    guard.lock()?;
     if key_path.exists() {
         let bytes = std::fs::read(&key_path)?;
         if bytes.len() == 32 {
@@ -720,6 +746,7 @@ fn load_or_create_master_key() -> Result<Zeroizing<[u8; 32]>> {
             key.copy_from_slice(&bytes);
             return Ok(key);
         }
+        return Err(VaultError::Crypto);
     }
     if let Some(parent) = key_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -756,12 +783,15 @@ fn decrypt(master: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = PathBuf::from(format!("{}.agtmp", path.display()));
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)?;
+    let tmp = path.with_file_name(format!(".ag-{:016x}.tmp", rand::random::<u64>()));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
@@ -775,6 +805,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         }
     }
     std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
     Ok(())
 }
 

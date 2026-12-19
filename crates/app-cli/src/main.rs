@@ -1,3 +1,7 @@
+mod activity;
+mod editor;
+mod policy;
+
 #[cfg(feature = "tray")]
 mod tray;
 
@@ -32,6 +36,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Validate a team policy. Optionally activate a version in a managed directory.
+    TeamPolicy {
+        file: PathBuf,
+        /// Check write scopes against this workspace.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Store the revision and atomically replace this directory's active.json.
+        #[arg(long)]
+        activate_in: Option<PathBuf>,
+    },
     /// Run a coding agent under the proxy, phantom vault, and turn-coupled snapshotter.
     Run {
         /// Mask untracked .env* files on disk in addition to process env injection.
@@ -52,6 +66,21 @@ enum Commands {
         /// Working directory for the agent session.
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Stop the supervised process tree after this many seconds (1-86400).
+        #[arg(long)]
+        max_seconds: Option<u64>,
+        #[arg(long, hide = true, conflicts_with = "interactive", requires = "no_ui")]
+        editor_port: Option<u16>,
+        /// Restrict reported edit hooks to a workspace path. Repeat for more paths.
+        /// Requires a compatible installed hook. Does not constrain direct writes.
+        #[arg(long)]
+        write_path: Vec<PathBuf>,
+        /// Refuse concurrent AgentGuard runs in this workspace and data directory.
+        #[arg(long)]
+        exclusive: bool,
+        /// Explicit JSON policy for time, reported usage and hook write paths.
+        #[arg(long, conflicts_with_all = ["max_seconds", "write_path"])]
+        policy: Option<PathBuf>,
         /// Agent command and arguments (e.g. claude, codex, gemini).
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -76,6 +105,21 @@ enum Commands {
         checkpoint: Option<i64>,
         #[arg(long)]
         workspace: Option<PathBuf>,
+    },
+    /// Preview a rewind without changing files. Omit ID to list workspace history.
+    Preview {
+        /// Summarize recent workspace sessions without request bodies (JSON).
+        #[arg(long, conflicts_with = "id")]
+        activity: bool,
+        #[arg(value_name = "CHECKPOINT_ID")]
+        id: Option<i64>,
+        /// Show one checkpoint text file for a local diff (up to 1 MiB).
+        #[arg(long, requires = "id")]
+        file: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// List recorded rollback checkpoints.
     Checkpoints {
@@ -151,6 +195,7 @@ enum McpCommands {
 
 #[derive(Clone, Debug, clap::ValueEnum)]
 enum HookFormat {
+    Cursor,
     Auto,
     Antigravity,
     Claude,
@@ -158,6 +203,7 @@ enum HookFormat {
 
 #[derive(Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum HookTarget {
+    Cursor,
     Claude,
     Antigravity,
 }
@@ -172,7 +218,7 @@ enum HookCommands {
         #[arg(long, value_enum, default_value_t = HookFormat::Auto)]
         format: HookFormat,
     },
-    /// Install a PreToolUse hook config into `.claude/settings.local.json` or `.agents/hooks.json`.
+    /// Install a workspace hook for Claude, Cursor or Antigravity.
     Install {
         #[arg(long, value_enum, default_value_t = HookTarget::Claude)]
         target: HookTarget,
@@ -237,13 +283,15 @@ fn main() -> Result<()> {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    // Crash recovery: restore any orphaned masked .env* files from previous hard exits.
-    let recovered = recover_pending_sessions().unwrap_or(0);
-    if recovered > 0 {
-        eprintln!("[agentguard] recovered {recovered} orphaned .env vault session(s)");
+    let cli = Cli::parse();
+    // Inspecting history must never trigger an unrelated vault restore.
+    if !matches!(&cli.cmd, Some(Commands::Preview { .. } | Commands::TeamPolicy { .. })) {
+        let recovered = recover_pending_sessions().context("could not recover a pending environment file")?;
+        if recovered > 0 {
+            eprintln!("[agentguard] recovered {recovered} orphaned .env vault session(s)");
+        }
     }
 
-    let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
         let pal = AnsiPalette::stdout();
         if pal.enabled {
@@ -255,6 +303,10 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
+        Commands::TeamPolicy { file, workspace, activate_in } => {
+            let root = workspace.unwrap_or(std::env::current_dir()?).canonicalize()?;
+            policy::manage(&file, &root, activate_in.as_deref())
+        }
         Commands::Run {
             strict_env_mask,
             force_tracked,
@@ -262,6 +314,11 @@ fn main() -> Result<()> {
             no_ui,
             interactive,
             workspace,
+            max_seconds,
+            editor_port,
+            write_path,
+            exclusive,
+            policy,
             command,
         } => tokio::runtime::Runtime::new()?.block_on(cmd_run(
             strict_env_mask,
@@ -270,10 +327,15 @@ fn main() -> Result<()> {
             no_ui,
             interactive,
             workspace,
+            policy::Policy::load(policy.as_deref(), max_seconds, write_path)?.with_team(exclusive)?,
+            editor_port,
             command,
         )),
         Commands::TrustCa { print_path } => cmd_trust_ca(print_path),
         Commands::UntrustCa => cmd_untrust_ca(),
+        Commands::Preview { id, workspace, json, file, activity } => {
+            cmd_preview(id, workspace, json, file.as_deref(), activity)
+        }
         Commands::Rollback {
             id,
             turn,
@@ -312,6 +374,8 @@ async fn cmd_run(
     no_ui: bool,
     interactive: bool,
     workspace: Option<PathBuf>,
+    policy: policy::Policy,
+    editor_port: Option<u16>,
     command: Vec<String>,
 ) -> Result<()> {
     let ws = match workspace {
@@ -319,12 +383,23 @@ async fn cmd_run(
         None => std::env::current_dir()?,
     };
     let ws = core_store::canonicalize_clean(&ws);
+    let scope = policy.scope(&ws)?;
+    let _lease = policy::lease(&core_store::data_dir(), &ws, policy.exclusive || strict_env_mask)?;
+    let mut editor = match editor_port {
+        Some(port) => Some(editor::Editor::connect(port).await?),
+        None => None,
+    };
 
     let store = Store::open_default()?;
     let program = command[0].clone();
     let args = command[1..].to_vec();
 
     let session_id = store.start_session(&program, &ws)?;
+    let _recovery_claim = if strict_env_mask {
+        Some(core_vault::claim_recovery(&session_id)?.context("recovery journal already in use")?)
+    } else {
+        None
+    };
     let mut session_guard = SessionCleanupGuard::new(store.clone(), session_id.clone());
     let mode = if strict_env_mask {
         IsolationMode::StrictFileMask
@@ -409,6 +484,21 @@ async fn cmd_run(
                         secret_hits: info.secret_hits,
                         client_timed_out: info.client_timed_out,
                     }));
+                    if editor_port.is_some() {
+                        let decision = match editor.as_mut() {
+                            Some(channel) => tokio::time::timeout(
+                                std::time::Duration::from_secs(45),
+                                channel.decide(&info),
+                            ).await.ok().and_then(Result::ok),
+                            None => None,
+                        };
+                        if decision.is_none() {
+                            editor = None;
+                            eprintln!("[agentguard] Editor approval unavailable. Blocking this and subsequent prompts.");
+                        }
+                        approvals.resolve(&info.id, decision.unwrap_or(ApprovalAction::BlockAndMock403));
+                        continue;
+                    }
                     // Lazy-spawn the Tauri Toast HUD only on the first outbound approval pause (zero WebView at idle).
                     let toast_active = if !no_ui {
                         ensure_toast_ui_running(&ui_child_for_ev, &ui_ep, &ui_tok)
@@ -488,6 +578,10 @@ async fn cmd_run(
     });
 
     let mut extra_env = HashMap::new();
+    if let Some(scope) = scope {
+        eprintln!("[agentguard] Scoped edit checks require an installed hook. Direct writes are outside hook coverage.");
+        extra_env.insert(policy::SCOPE_ENV.into(), scope);
+    }
     extra_env.insert("AGENTGUARD_SESSION_ID".into(), session_id.clone());
     extra_env.insert(
         "AGENTGUARD_BASELINE_CHECKPOINT".into(),
@@ -556,7 +650,40 @@ async fn cmd_run(
         }
     };
 
+    if let Some(limit) = policy.reported_tokens {
+        eprintln!("[agentguard] Stop at {limit} reported tokens. Missing or late usage can exceed this estimate.");
+    }
     let exit_code = tokio::select! {
+        _ = async {
+            let Some(limit) = policy.reported_tokens else {
+                return std::future::pending::<()>().await;
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                match store.reported_usage(&session_id) {
+                    Ok((Some(total), _)) if total >= limit => break,
+                    Err(err) => {
+                        eprintln!("[agentguard] Usage check failed: {err}");
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+        } => {
+            eprintln!("[agentguard] Stopping the process tree under the reported usage policy.");
+            child.kill_tree();
+            125
+        }
+        _ = async {
+            match policy.seconds {
+                Some(seconds) => tokio::time::sleep(std::time::Duration::from_secs(seconds)).await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            eprintln!("[agentguard] Time limit reached. Stopping the supervised process tree.");
+            child.kill_tree();
+            124
+        }
         res = child.wait() => {
             match res {
                 Ok(status) => status.code().unwrap_or(1),
@@ -581,9 +708,11 @@ async fn cmd_run(
         srv.shutdown();
     }
     proxy.shutdown();
-    let _ = restore_session_files(&session_id);
+    restore_session_files(&session_id).context("could not restore masked environment files")?;
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-    let _ = snapshot.checkpoint_if_changed(None, "session_end", &[]);
+    if let Err(error) = snapshot.checkpoint_if_changed(None, "session_end", &[]) {
+        eprintln!("[agentguard] Session end checkpoint failed: {error}");
+    }
     let _ = store.end_session(&session_id, if exit_code == 0 { "exited" } else { "error" });
     session_guard.disarm();
 
@@ -619,6 +748,63 @@ fn cmd_untrust_ca() -> Result<()> {
     let ca = CaAuthority::load_or_create()?;
     let msg = ca.remove_from_os_trust_store()?;
     println!("{msg}");
+    Ok(())
+}
+
+fn cmd_preview(
+    id: Option<i64>,
+    workspace: Option<PathBuf>,
+    json: bool,
+    file: Option<&str>,
+    activity: bool,
+) -> Result<()> {
+    let ws = core_store::canonicalize_clean(&workspace.unwrap_or(std::env::current_dir()?));
+    let store = Store::open_default()?;
+    if activity {
+        println!("{}", serde_json::to_string(&activity::recent(&store, &ws)?)?);
+        return Ok(());
+    }
+    let Some(id) = id else {
+        let history = store.workspace_history(&ws)?;
+        if json {
+            println!("{}", serde_json::to_string(&history)?);
+        } else if history.is_empty() {
+            println!("No checkpoints for this workspace.");
+        } else {
+            for cp in history {
+                println!("{}  {}  {}  {}", cp.id, cp.agent, cp.label, cp.status);
+            }
+        }
+        return Ok(());
+    };
+    if let Some(path) = file {
+        let text = core_snapshot::checkpoint_text(&store, &ws, id, path)?;
+        if json {
+            println!("{}", serde_json::to_string(&text)?);
+        } else {
+            print!("{text}");
+        }
+        return Ok(());
+    }
+    let plan = core_snapshot::preview_checkpoint(&store, &ws, id)?;
+    if json {
+        println!("{}", serde_json::to_string(&plan)?);
+        return Ok(());
+    }
+    println!("Checkpoint {id} (preview only). Changes may include your own edits.");
+    for (label, files) in [
+        ("Remove", &plan.remove),
+        ("Replace", &plan.replace),
+        ("Recreate", &plan.recreate),
+        ("Restore database", &plan.restore_databases),
+        ("Leave database untouched", &plan.preserve_databases),
+    ] {
+        println!("{label} ({})", files.len());
+        for path in files {
+            println!("  {path:?}");
+        }
+    }
+    println!("External actions and ignored files are outside this preview.");
     Ok(())
 }
 
@@ -776,9 +962,16 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
             };
 
             let has_tool_call = val.get("toolCall").is_some();
+            if matches!(format, HookFormat::Cursor)
+                && (has_tool_call || tool.is_some() || !val["tool_input"].is_object()
+                    || val["tool_name"].as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                println!("{}", serde_json::json!({"permission":"deny","user_message":"Invalid Cursor tool request"}));
+                return Ok(());
+            }
             let use_antigravity = match format {
                 HookFormat::Antigravity => true,
-                HookFormat::Claude => false,
+                HookFormat::Claude | HookFormat::Cursor => false,
                 HookFormat::Auto => has_tool_call,
             };
 
@@ -803,11 +996,27 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
                 tool_name: tool_name.clone(),
                 input_json: input_json.clone(),
             };
-            let (allow, reason) = match send_ipc_request(&ep, &req).await {
+            let (mut allow, mut reason) = match send_ipc_request(&ep, &req).await {
                 Ok(IpcResponse::HookVerdict { allow, reason }) => (allow, reason),
                 _ => evaluate_hook_tool_use(&tool_name, &input_json),
             };
+            if allow && let Some(scope) = std::env::var_os(policy::SCOPE_ENV) {
+                let cwd = core_store::canonicalize_clean(&std::env::current_dir()?);
+                if let Err(err) = policy::check(&scope.to_string_lossy(), &cwd, &tool_name, &input_json) {
+                    allow = false;
+                    reason = Some(format!("AgentGuard task policy: {err}"));
+                }
+            }
 
+            if matches!(format, HookFormat::Cursor) {
+                let verdict = if allow {
+                    serde_json::json!({"permission": "allow"})
+                } else {
+                    serde_json::json!({"permission":"deny","user_message":reason.unwrap_or_else(|| "Invalid or blocked Cursor tool request".into())})
+                };
+                println!("{verdict}");
+                return Ok(());
+            }
             if use_antigravity {
                 let resp = if allow {
                     serde_json::json!({ "decision": "allow" })
@@ -840,18 +1049,33 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
                 exe.display().to_string()
             };
             match target {
+                HookTarget::Cursor => {
+                    let dir = ws.join(".cursor");
+                    std::fs::create_dir_all(&dir)?;
+                    if dir.canonicalize()?.parent() != Some(ws.canonicalize()?.as_path()) {
+                        bail!("Cursor configuration is outside the workspace");
+                    }
+                    let path = dir.join("hooks.json");
+                    let config = serde_json::json!({"version":1,"hooks":{"preToolUse":[{
+                        "command":"agentguard hook check --format cursor", "failClosed":true
+                    }]}});
+                    let mut file = std::fs::File::create_new(&path)
+                        .context("Cannot create .cursor/hooks.json. For existing hooks, merge the AgentGuard preToolUse entry manually.")?;
+                    serde_json::to_writer_pretty(&mut file, &config)?;
+                    println!("Created {}. Ensure AgentGuard 0.1.4 is on Cursor's PATH.", path.display());
+                }
                 HookTarget::Antigravity => {
                     let path = ws.join(".agents").join("hooks.json");
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
                     let mut doc: serde_json::Value = if path.is_file() {
-                        serde_json::from_str(&std::fs::read_to_string(&path)?)
-                            .unwrap_or_else(|_| serde_json::json!({}))
+                        serde_json::from_str(&std::fs::read_to_string(&path)?)?
                     } else {
                         serde_json::json!({})
                     };
-                    if let Some(obj) = doc.as_object_mut() {
+                    {
+                        let obj = doc.as_object_mut().context("expected a hooks object")?;
                         obj.insert(
                             "agentguard-pretool".into(),
                             serde_json::json!({
@@ -875,23 +1099,21 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
                         std::fs::create_dir_all(parent)?;
                     }
                     let mut doc: serde_json::Value = if path.is_file() {
-                        serde_json::from_str(&std::fs::read_to_string(&path)?)
-                            .unwrap_or_else(|_| serde_json::json!({}))
+                        serde_json::from_str(&std::fs::read_to_string(&path)?)?
                     } else {
                         serde_json::json!({})
                     };
-                    if !doc.is_object() {
-                        doc = serde_json::json!({});
-                    }
-                    let root = doc.as_object_mut().unwrap();
+                    let root = doc.as_object_mut().context("expected a settings object")?;
                     let hooks = root
                         .entry("hooks")
                         .or_insert_with(|| serde_json::json!({}));
-                    if let Some(hobj) = hooks.as_object_mut() {
+                    {
+                        let hobj = hooks.as_object_mut().context("expected a hooks object")?;
                         let pre = hobj
                             .entry("PreToolUse")
                             .or_insert_with(|| serde_json::json!([]));
-                        if let Some(arr) = pre.as_array_mut() {
+                        {
+                            let arr = pre.as_array_mut().context("expected a PreToolUse array")?;
                             let cmd_str = format!("{quoted_exe} hook check --format claude");
                             let already = arr.iter().any(|item| item.to_string().contains("hook check"));
                             if !already {

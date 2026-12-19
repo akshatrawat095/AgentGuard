@@ -1,5 +1,9 @@
 [package]
-name = "core-ipc"
+name = "agentguard-ipc"
+description = "Local communication between AgentGuard processes"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

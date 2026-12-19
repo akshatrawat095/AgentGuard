@@ -1,5 +1,9 @@
 [package]
-name = "core-store"
+name = "agentguard-store"
+description = "SQLite storage for AgentGuard sessions, checkpoints and activity logs"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

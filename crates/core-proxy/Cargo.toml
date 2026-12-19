@@ -1,5 +1,9 @@
 [package]
-name = "core-proxy"
+name = "agentguard-proxy"
+description = "HTTP and WebSocket traffic policies for AgentGuard"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 

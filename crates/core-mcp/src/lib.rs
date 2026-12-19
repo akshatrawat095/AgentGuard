@@ -17,7 +17,7 @@ pub enum McpError {
     Json(#[from] serde_json::Error),
     #[error("store error: {0}")]
     Store(#[from] core_store::StoreError),
-    #[error("missing mcpServers object in {0}")]
+    #[error("missing MCP server map in {0}")]
     InvalidConfig(PathBuf),
 }
 
@@ -382,7 +382,7 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
     let raw = std::fs::read_to_string(config_path)?;
     let mut doc: Value = serde_json::from_str(&raw)?;
 
-    let maps = collect_mcp_server_maps(&mut doc);
+    let maps = collect_mcp_server_maps(&mut doc, config_path);
     if maps.is_empty() {
         if has_claude_state_shape(&doc) {
             return Ok(0);
@@ -392,7 +392,8 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
 
     let backup_dir = core_store::data_dir().join("mcp_backups");
     std::fs::create_dir_all(&backup_dir)?;
-    let hash = blake3::hash(config_path.to_string_lossy().as_bytes());
+    let absolute = std::fs::canonicalize(config_path)?;
+    let hash = blake3::hash(absolute.to_string_lossy().as_bytes());
     let backup_path = backup_dir.join(format!("{}.json", &hash.to_hex()[..12]));
     if !backup_path.exists() {
         std::fs::write(&backup_path, raw.as_bytes())?;
@@ -405,6 +406,12 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
             let Some(obj) = entry.as_object_mut() else {
                 continue;
             };
+            if obj.get("type").is_some_and(|kind| kind != "stdio")
+                || obj.contains_key("url")
+                || obj.get("args").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+            {
+                continue;
+            }
             let Some(cmd) = obj.get("command").and_then(|c| c.as_str()).map(str::to_string) else {
                 continue;
             };
@@ -441,14 +448,16 @@ pub fn wrap_mcp_config(config_path: &Path, agentguard_bin: &Path) -> Result<usiz
         }
     }
 
-    std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
+    if wrapped > 0 {
+        std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
+    }
     Ok(wrapped)
 }
 
 pub fn unwrap_mcp_config(config_path: &Path) -> Result<usize> {
     let raw = std::fs::read_to_string(config_path)?;
     let mut doc: Value = serde_json::from_str(&raw)?;
-    let maps = collect_mcp_server_maps(&mut doc);
+    let maps = collect_mcp_server_maps(&mut doc, config_path);
     if maps.is_empty() {
         if has_claude_state_shape(&doc) {
             return Ok(0);
@@ -477,7 +486,8 @@ pub fn unwrap_mcp_config(config_path: &Path) -> Result<usize> {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(sep_idx) = args.iter().position(|a| a == "--") {
+            if args.len() >= 6 && args[0] == "mcp" && args[1] == "run" && args[2] == "--server" && args[4] == "--" {
+                let sep_idx = 4;
                 if let Some(orig_cmd) = args.get(sep_idx + 1) {
                     let orig_args: Vec<Value> = args[sep_idx + 2..]
                         .iter()
@@ -492,17 +502,19 @@ pub fn unwrap_mcp_config(config_path: &Path) -> Result<usize> {
         }
     }
 
-    std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
+    if unwrapped > 0 {
+        std::fs::write(config_path, serde_json::to_string_pretty(&doc)?)?;
+    }
     Ok(unwrapped)
 }
 
-fn collect_mcp_server_maps(doc: &mut Value) -> Vec<&mut serde_json::Map<String, Value>> {
+fn collect_mcp_server_maps<'a>(doc: &'a mut Value, config: &Path) -> Vec<&'a mut serde_json::Map<String, Value>> {
     let mut out = Vec::new();
     let Some(root) = doc.as_object_mut() else {
         return out;
     };
     for (k, v) in root.iter_mut() {
-        if k == "mcpServers" {
+        if k == "mcpServers" || (k == "servers" && config.ends_with(".vscode/mcp.json")) {
             if let Some(top) = v.as_object_mut() {
                 out.push(top);
             }
@@ -579,6 +591,31 @@ mod tests {
         let a = json!({"inputSchema": {"b": 2, "a": 1}, "description": "query"});
         let b = json!({"description": "query", "inputSchema": {"a": 1, "b": 2}});
         assert_eq!(canonicalize_json(&a), canonicalize_json(&b));
+    }
+
+    #[test]
+    fn vscode_stdio_only_roundtrip() {
+        let root = std::env::temp_dir().join(format!("ag-vscode-{}", core_store::now_ms()));
+        let folder = root.join(".vscode");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("mcp.json");
+        let original = serde_json::json!({
+            "servers": {
+                "local":{"type":"stdio","command":"node","args":["example.js"],"env":{"A":"B"}},
+                "remote":{"type":"http","url":"https://example.org"},
+                "custom":{"command":"agentguard","args":["run","--","node"]},
+                "invalid":{"command":"foo","args":[42]}
+            },
+            "inputs":[{"id":"test"}]
+        });
+        std::fs::write(&file, original.to_string()).unwrap();
+        let exe = root.join("agentguard");
+        assert_eq!(wrap_mcp_config(&file, &exe).unwrap(), 1);
+        assert_eq!(wrap_mcp_config(&file, &exe).unwrap(), 0);
+        assert_eq!(unwrap_mcp_config(&file).unwrap(), 1);
+        let restored: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(restored, original);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

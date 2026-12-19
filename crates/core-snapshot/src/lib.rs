@@ -138,15 +138,45 @@ impl SnapshotEngine {
 
     fn build_baseline(&self) -> Result<()> {
         let paths = walk_workspace(&self.workspace)?;
-        let mut guard = self.manifest.lock().expect("manifest lock poisoned");
-        for abs in paths {
-            if is_sqlite_sidecar(&abs) {
-                continue;
+        // Overlap small blob writes without dropping fsync. Keep large files and
+        // SQLite backups serial so worker count cannot multiply backup memory.
+        let workers = if paths.len() < 256 { 1 } else { 8 };
+        let mut manifest = HashMap::with_capacity(paths.len());
+        let mut serial = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::new();
+            for chunk in paths.chunks(paths.len().div_ceil(workers).max(1)) {
+                let blobs = &self.blobs_dir;
+                handles.push(scope.spawn(move || -> Result<_> {
+                    let mut captured = Vec::with_capacity(chunk.len());
+                    let mut deferred = Vec::new();
+                    for abs in chunk {
+                        if is_sqlite_sidecar(abs) {
+                            continue;
+                        }
+                        if is_sqlite_db(abs) || std::fs::metadata(abs).is_ok_and(|m| m.len() > 1_048_576) {
+                            deferred.push(abs);
+                        } else if let Some((meta, _)) = capture_file(abs, blobs, true)? {
+                            captured.push((abs.clone(), meta));
+                        }
+                    }
+                    Ok((captured, deferred))
+                }));
             }
-            if let Some((meta, _)) = capture_file(&abs, &self.blobs_dir, true)? {
-                guard.insert(abs, meta);
+            for handle in handles {
+                let (captured, deferred) = handle.join()
+                    .map_err(|_| std::io::Error::other("baseline worker stopped"))??;
+                manifest.extend(captured);
+                serial.extend(deferred);
+            }
+            Ok(())
+        })?;
+        for abs in serial {
+            if let Some((meta, _)) = capture_file(abs, &self.blobs_dir, true)? {
+                manifest.insert(abs.clone(), meta);
             }
         }
+        *self.manifest.lock().expect("manifest lock poisoned") = manifest;
         Ok(())
     }
 
@@ -416,14 +446,14 @@ impl SnapshotEngine {
     }
 }
 
-/// Restores workspace to a specific checkpoint ID, creating a Pre-Rollback safety
-/// checkpoint first so accidental rewinds are themselves undoable.
-pub fn rollback_to_checkpoint(
+mod preview;
+pub use preview::{RewindPreview, checkpoint_text, preview_checkpoint};
+
+fn load_target(
     store: &Store,
     workspace: &Path,
     checkpoint_id: i64,
-) -> Result<RollbackReport> {
-    let started = Instant::now();
+) -> Result<(PathBuf, String, WorkspaceManifest)> {
     let workspace = std::fs::canonicalize(workspace)?;
     let target_cp = store.get_checkpoint(checkpoint_id)?;
     let expected = store.session_workspace(&target_cp.session_id)?;
@@ -445,6 +475,18 @@ pub fn rollback_to_checkpoint(
     }
     target_manifest.files.retain(|rel, _| !is_sqlite_sidecar(Path::new(rel)));
 
+    Ok((workspace, target_cp.session_id, target_manifest))
+}
+
+/// Restores workspace to a specific checkpoint ID, creating a Pre-Rollback safety
+/// checkpoint first so accidental rewinds are themselves undoable.
+pub fn rollback_to_checkpoint(
+    store: &Store,
+    workspace: &Path,
+    checkpoint_id: i64,
+) -> Result<RollbackReport> {
+    let started = Instant::now();
+    let (workspace, session_id, mut target_manifest) = load_target(store, workspace, checkpoint_id)?;
     // Record pre-rollback snapshot before modifying any workspace files.
     let blobs_dir = core_store::blobs_dir();
     std::fs::create_dir_all(&blobs_dir)?;
@@ -487,7 +529,7 @@ pub fn rollback_to_checkpoint(
         }
     }
     let pre_id = store.insert_checkpoint(
-        &target_cp.session_id,
+        &session_id,
         // Keep retries by turn ID pointing at the original checkpoint.
         None,
         &format!("pre_rollback_to_{checkpoint_id}"),
@@ -540,6 +582,13 @@ pub fn rollback_to_checkpoint(
     // Restore missing or modified ordinary files from the blob store.
     for (rel, meta) in &target_manifest.files {
         if meta.is_sqlite || is_sqlite_db(Path::new(rel)) {
+            continue;
+        }
+        // The safety checkpoint already hashed the contents on disk. Leave
+        // matching files alone, including any edits made since that scan.
+        if pre_manifest.files.get(rel).is_some_and(|before| {
+            !before.is_sqlite && before.len == meta.len && before.blake3 == meta.blake3
+        }) {
             continue;
         }
         let abs = workspace.join(rel);
@@ -778,13 +827,12 @@ fn capture_file(
 }
 
 fn current_file_matches(abs: &Path, expected: &FileMeta) -> bool {
-    let Ok(bytes) = std::fs::read(abs) else {
+    let Ok(mut file) = File::open(abs) else {
         return false;
     };
-    if bytes.len() as u64 != expected.len {
-        return false;
-    }
-    blake3::hash(&bytes).to_hex().as_str() == expected.blake3
+    let mut hash = blake3::Hasher::new();
+    matches!(std::io::copy(&mut file, &mut hash), Ok(n) if n == expected.len)
+        && hash.finalize().to_hex().as_str() == expected.blake3
 }
 
 /// Uses SQLite's Online Backup API in 64-page chunks with a strict deadline so
@@ -1076,6 +1124,10 @@ mod tests {
         let sid = store.start_session("test", &a).unwrap();
         let turn = store.start_turn(&sid, 1, "test").unwrap();
         let cp = store.insert_checkpoint(&sid, Some(turn), "base", r#"{"files":{}}"#, "[]").unwrap();
+        assert!(matches!(
+            preview_checkpoint(&store, &b, cp),
+            Err(SnapshotError::WorkspaceMismatch { .. })
+        ));
         for result in [
             rollback_to_checkpoint(&store, &b, cp),
             rollback_to_turn(&store, &b, turn),
@@ -1106,6 +1158,11 @@ mod tests {
         drop(engine);
         std::fs::write(&wal, "current").unwrap();
         std::fs::write(&code, "after").unwrap();
+        let preview = preview_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
+        assert_eq!(preview.preserve_databases, ["large.sqlite"]);
+        assert_eq!(preview.replace, ["main.rs"]);
+        assert!(preview.remove.is_empty());
+        assert_eq!(std::fs::read_to_string(&code).unwrap(), "after");
         let report = rollback_to_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
         assert_eq!(report.preserved_databases, 1);
         assert_eq!(report.deleted_files, 0);
@@ -1148,6 +1205,14 @@ mod tests {
         std::fs::remove_dir_all(ws.join("src")).unwrap();
         std::fs::write(ws.join("pwned.txt"), "malicious").unwrap();
         std::fs::write(&db_path, b"corrupted bytes").unwrap();
+        let before = store.list_checkpoints(Some(&sid), 10).unwrap().len();
+        let preview = preview_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
+        assert_eq!(preview.remove, ["pwned.txt"]);
+        assert_eq!(preview.recreate, ["src/main.rs"]);
+        assert_eq!(preview.restore_databases.len(), 1);
+        assert_eq!(store.list_checkpoints(Some(&sid), 10).unwrap().len(), before);
+        assert!(ws.join("pwned.txt").exists());
+        assert!(!ws.join("src/main.rs").exists());
 
         let report = rollback_to_checkpoint(&store, &ws, cp.checkpoint_id).unwrap();
         assert!(report.restored_files >= 2);

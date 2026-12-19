@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Local development
+- Keep live strict masking sessions separate from orphan recovery. Preserve environment file line endings, refuse duplicate masked keys and restrict new vault files on Unix.
+- Update the bundled SQLite dependency. Capture small files concurrently, compare files in parallel during large previews and reuse safety checkpoint hashes during rewind.
+- Add single-file recovery proposals, overlap warnings, editor approvals, local statement comparison and Rust, Node.js and Python test summaries in VS Code.
+- Add optional exclusive workspace sessions, versioned team policy activation, an experimental Cursor hook and a JetBrains checkpoint preview.
+- Exclude billing administrator and package publishing credentials from supervised child environments.
+- Add a disposable SQLite recovery demo, optional live client checks and a daily OpenAI API project cost comparison.
+- Support explicit VS Code stdio MCP configuration, scoped edit hooks, process deadlines and budgets based on reported tokens.
+- Allow sandbox cancellation while waiting for process exit.
+- Add `agentguard preview` to list workspace checkpoints and `agentguard preview <ID>` to inspect proposed changes before a rewind.
+- Add a local VS Code extension for supervised CLI tasks, workspace history, text comparisons and build or test task results.
+
+### Packaging
+- Prepare `agentguard-cli` and eight supporting libraries for crates.io. The executable remains `agentguard`. The desktop dashboard ships separately.
+
 ## [0.1.3] - 2026-12-14
 
 ### Fixed
