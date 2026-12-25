@@ -319,10 +319,9 @@ impl SnapshotEngine {
                     }
                     continue;
                 }
-                if let Some((meta, hashed)) = capture_file(&abs, &self.blobs_dir, false)? {
-                    if hashed {
-                        files_hashed += 1;
-                    }
+                if let Some((meta, _)) = capture_file(&abs, &self.blobs_dir, false)? {
+                    // Count hashing work even when the resulting blob already exists.
+                    files_hashed += 1;
                     let prev_hash = guard.get(&abs).map(|m| m.blake3.as_str());
                     if prev_hash != Some(meta.blake3.as_str()) {
                         any_changed = true;
@@ -673,6 +672,18 @@ pub fn rollback_to_turn(store: &Store, workspace: &Path, turn_id: i64) -> Result
     rollback_to_checkpoint(store, workspace, cp.id)
 }
 
+fn read_only_event(kind: notify::EventKind) -> bool {
+    use notify::event::{AccessKind, AccessMode};
+    // inotify sends Open(Any) even for our own baseline reads. Opening a
+    // handle is not a write. Keep Close(Write), Modify and rescan signals.
+    matches!(
+        kind,
+        notify::EventKind::Access(
+            AccessKind::Read | AccessKind::Open(_) | AccessKind::Close(AccessMode::Read)
+        )
+    )
+}
+
 fn start_watcher(
     workspace: &Path,
     dirty_paths: Arc<DashSet<PathBuf>>,
@@ -683,6 +694,9 @@ fn start_watcher(
         Ok(ev) => {
             if ev.need_rescan() {
                 watch_overflow.store(true, Ordering::Release);
+                return;
+            }
+            if read_only_event(ev.kind) {
                 return;
             }
             for p in ev.paths {
@@ -1093,6 +1107,15 @@ fn rel_string(workspace: &Path, abs: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_reads_do_not_dirty_the_manifest_but_writes_do() {
+        use notify::{EventKind, event::{AccessKind, AccessMode, ModifyKind}};
+        assert!(read_only_event(EventKind::Access(AccessKind::Open(AccessMode::Any))));
+        assert!(read_only_event(EventKind::Access(AccessKind::Close(AccessMode::Read))));
+        assert!(!read_only_event(EventKind::Access(AccessKind::Close(AccessMode::Write))));
+        assert!(!read_only_event(EventKind::Modify(ModifyKind::Any)));
+    }
 
     #[test]
     fn missing_watcher_rescans_and_retries_after_failed_walk() {
