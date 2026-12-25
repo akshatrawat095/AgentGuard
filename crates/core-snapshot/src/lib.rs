@@ -1371,24 +1371,33 @@ mod tests {
 
     #[tokio::test]
     async fn dirty_set_checkpoint_only_hashes_modified_files() {
-        let root = std::env::temp_dir().join(format!("ag-dirty-{}", core_store::now_ms()));
+        let root = std::env::temp_dir().join(format!("ag-dirty-{}", Uuid::new_v4()));
         let ws = root.join("mono");
+        // Stage the fixture outside the watched tree. macOS can deliver the
+        // last batch of file creation events after the watcher has started.
+        let staging = root.join("staging");
         for shard in 0..20 {
-            let dir = ws.join(format!("pkg_{shard}"));
+            let dir = staging.join(format!("pkg_{shard}"));
             std::fs::create_dir_all(&dir).unwrap();
             for i in 0..100 {
                 std::fs::write(dir.join(format!("mod_{i}.rs")), format!("pub fn f{i}() {{}}\n")).unwrap();
             }
         }
 
+        std::fs::rename(staging, &ws).unwrap();
         let store = Store::open(&root.join("flight.db")).unwrap();
         let sid = store.start_session("claude", &ws).unwrap();
-        let engine = SnapshotEngine::open(ws.clone(), sid, store).unwrap();
-
-        // Modify a single file and trigger a targeted pre-tool checkpoint.
-        let target = ws.join("pkg_3/mod_7.rs");
-        std::fs::write(&target, "pub fn f7() -> u32 { 42 }\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        // Follow the CLI lifecycle before measuring incremental work.
+        engine.checkpoint(None, "session_start", &[]).unwrap();
+        let target = engine.workspace.join("pkg_3/mod_7.rs");
+        let edited = b"pub fn f7() -> u32 { 42 }\n";
+        std::fs::write(&target, edited).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !engine.dirty_paths.contains(&target) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("watcher did not report the edited file");
 
         let outcome = engine
             .checkpoint(Some(1), "pre_edit", std::slice::from_ref(&target))
@@ -1399,11 +1408,16 @@ mod tests {
             outcome.elapsed_ms
         );
         assert!(
-            outcome.files_hashed <= 2,
+            (1..=2).contains(&outcome.files_hashed),
             "expected incremental hash only, hashed {}",
             outcome.files_hashed
         );
+        let (_, _, manifest) = load_target(&store, &ws, outcome.checkpoint_id).unwrap();
+        assert_eq!(manifest.files.len(), 2000);
+        assert_eq!(manifest.files["pkg_3/mod_7.rs"].blake3, blake3::hash(edited).to_hex().as_str());
 
+        drop(engine);
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
 
