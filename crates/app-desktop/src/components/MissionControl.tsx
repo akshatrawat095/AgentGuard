@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { MouseEvent, useState } from "react";
+import { MouseEvent, useEffect, useState } from "react";
 import {
   cleanWorkspacePath,
   formatAgentName,
@@ -24,6 +24,8 @@ export function MissionControl() {
     timeline,
     securityEvents,
     pending,
+    canApprove,
+    approvalError,
     statusMessage,
     selectSession,
     refreshStatus,
@@ -35,8 +37,20 @@ export function MissionControl() {
   const [activeTab, setActiveTab] = useState<InspectorTab>("all");
   const [refreshing, setRefreshing] = useState(false);
 
+  // Standalone windows cannot subscribe to privileged events. Recheck visible
+  // prompts so a decision made in the original run clears here as well.
+  const observing = !canApprove && pending.length > 0;
+  useEffect(() => {
+    if (!observing) return;
+    const timer = window.setInterval(() => {
+      void refreshStatus().catch(() => undefined);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [observing, refreshStatus]);
+
   const criticalAlerts = securityEvents.filter(
-    (e) => e.severity === "critical" || e.severity === "high"
+    (e) => (!e.session_id || e.session_id === selectedSessionId) &&
+      (e.severity === "critical" || e.severity === "high")
   );
   const activeCount = sessions.filter((s) => s.status === "running").length;
 
@@ -96,9 +110,13 @@ export function MissionControl() {
 
           <div className="hidden md:flex items-center gap-2 mr-3 text-[11px] font-medium">
             {pending.length > 0 ? (
-              <span className="px-2 py-0.5 bg-[#B02531] text-[#FCF8F2]">
+              <button
+                className="px-2 py-0.5 bg-[#B02531] text-[#FCF8F2] cursor-pointer"
+                onClick={() => void selectSession(pending[0].session_id)}
+                title="Show session awaiting approval"
+              >
                 {plural(pending.length, "Action")} Paused
-              </span>
+              </button>
             ) : activeCount > 0 ? (
               <span className="px-2 py-0.5 bg-[#1F6A71] text-[#FCF8F2]">
                 {activeCount} Active
@@ -147,7 +165,7 @@ export function MissionControl() {
         <div className="bg-[#B02531] text-[#FCF8F2] px-5 py-2 flex items-center justify-between gap-4 text-xs">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="mono text-[10.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 bg-[#2B1C15] text-[#FCF8F2] shrink-0">
-              Alert
+              {criticalAlerts[0].session_id ? "Session alert" : "Global alert"} · {formatTime(criticalAlerts[0].ts)}
             </span>
             <span className="font-medium truncate">{criticalAlerts[0].detail}</span>
           </div>
@@ -197,7 +215,9 @@ export function MissionControl() {
                       <span className="text-[13px] font-semibold text-[#FCF8F2] truncate">
                         {formatAgentName(s.agent)}
                       </span>
-                      {isFailed ? (
+                      {pending.some((p) => p.session_id === s.id) ? (
+                        <span className="text-xs bg-[#B02531] text-white px-2">Paused</span>
+                      ) : isFailed ? (
                         <span className="mono text-[9.5px] font-semibold uppercase tracking-wider px-1.5 py-0.5 bg-[#B02531] text-[#FCF8F2] shrink-0">
                           Failed
                         </span>
@@ -354,10 +374,12 @@ export function MissionControl() {
 
               <div className="flex-1 overflow-y-auto px-7 py-6">
                 <div className="max-w-[1060px] space-y-6">
-                  {pending.map((p) => (
+                  {pending.filter((p) => p.session_id === timeline.session.id).map((p) => (
                     <PendingBanner
                       key={p.id}
                       prompt={p}
+                      canApprove={canApprove}
+                      error={approvalError?.id === p.id ? approvalError.message : undefined}
                       onResolve={(id, action) => void resolveApproval(id, action)}
                     />
                   ))}
@@ -737,9 +759,13 @@ function DiffStat({
 
 function PendingBanner({
   prompt,
+  canApprove,
+  error,
   onResolve,
 }: {
   prompt: PendingPrompt;
+  canApprove: boolean;
+  error?: string;
   onResolve: (
     id: string,
     action: "allow_once" | "allow_read_only_for_host" | "block_and_mock403" | "kill_and_rewind"
@@ -750,7 +776,7 @@ function PendingBanner({
       <div className="min-w-0 space-y-1">
         <div className="flex items-center gap-2.5 flex-wrap">
           <span className="mono text-[10.5px] font-semibold uppercase px-2 py-0.5 bg-[#B02531] text-[#FCF8F2]">
-            Approval Required
+            {prompt.client_timed_out ? "Client timed out" : "Approval Required"}
           </span>
           <span className="mono text-xs font-semibold text-[#B02531]">{prompt.method}</span>
           <span className="mono text-xs font-semibold text-[#261913] truncate">
@@ -759,9 +785,23 @@ function PendingBanner({
           </span>
         </div>
         <p className="text-xs text-[#4D352A]">{prompt.reason}</p>
+        {!canApprove && (
+          <p className="text-sm font-semibold">
+            This window can only view approvals. Respond in the original run’s prompt or terminal.
+          </p>
+        )}
+        {error && <p role="alert" className="text-sm text-[#B02531]">Decision failed. {error}</p>}
       </div>
 
-      <div className="flex items-center gap-1.5 shrink-0">
+      {canApprove && prompt.client_timed_out && (
+        <button
+          className="px-3 py-1.5 bg-[#38261E] text-white text-xs font-semibold cursor-pointer"
+          onClick={() => onResolve(prompt.id, "block_and_mock403")}
+        >
+          Dismiss
+        </button>
+      )}
+      {canApprove && !prompt.client_timed_out && <div className="flex items-center gap-1.5 shrink-0">
         <button
           onClick={() => onResolve(prompt.id, "allow_once")}
           className="px-3 py-1.5 bg-[#1F6A71] hover:bg-[#165258] text-[#FCF8F2] text-xs font-semibold cursor-pointer"
@@ -786,7 +826,7 @@ function PendingBanner({
         >
           Kill
         </button>
-      </div>
+      </div>}
     </section>
   );
 }

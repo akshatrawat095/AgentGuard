@@ -33,6 +33,10 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "rcgen",
  "rusqlite",
  "rustls",
@@ -45,6 +49,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "uuid",
  "zeroize",
 ]
 

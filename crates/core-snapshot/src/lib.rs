@@ -52,10 +52,16 @@ pub enum SnapshotError {
 
 pub type Result<T> = std::result::Result<T, SnapshotError>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+mod packs;
+use packs::{capture_tree, PackLocation, PackReader};
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FileMeta {
     pub blake3: String,
+    #[serde(alias = "packed_len")]
     pub len: u64,
+    #[serde(default)]
+    pack: Option<PackLocation>,
     pub mtime_ms: i64,
     pub readonly: bool,
     pub is_sqlite: bool,
@@ -109,7 +115,8 @@ pub struct SnapshotEngine {
     manifest: Arc<Mutex<HashMap<PathBuf, FileMeta>>>,
     dirty_paths: Arc<DashSet<PathBuf>>,
     watch_overflow: Arc<AtomicBool>,
-    _watcher: Option<RecommendedWatcher>,
+    watcher: Option<RecommendedWatcher>,
+    checkpoint_retry: Mutex<bool>,
 }
 
 impl SnapshotEngine {
@@ -120,7 +127,11 @@ impl SnapshotEngine {
 
         let dirty_paths = Arc::new(DashSet::new());
         let watch_overflow = Arc::new(AtomicBool::new(false));
-        let watcher = start_watcher(&workspace, dirty_paths.clone(), watch_overflow.clone()).ok();
+        let watcher = start_watcher(&workspace, dirty_paths.clone(), watch_overflow.clone())
+            .map_err(|error| {
+                eprintln!("[agentguard] File watcher unavailable ({error}). Rescanning at checkpoints.");
+            })
+            .ok();
 
         let engine = Self {
             workspace,
@@ -130,7 +141,8 @@ impl SnapshotEngine {
             manifest: Arc::new(Mutex::new(HashMap::new())),
             dirty_paths,
             watch_overflow,
-            _watcher: watcher,
+            watcher,
+            checkpoint_retry: Mutex::new(false),
         };
         engine.build_baseline()?;
         Ok(engine)
@@ -138,40 +150,8 @@ impl SnapshotEngine {
 
     fn build_baseline(&self) -> Result<()> {
         let paths = walk_workspace(&self.workspace)?;
-        // Overlap small blob writes without dropping fsync. Keep large files and
-        // SQLite backups serial so worker count cannot multiply backup memory.
-        let workers = if paths.len() < 256 { 1 } else { 8 };
-        let mut manifest = HashMap::with_capacity(paths.len());
-        let mut serial = Vec::new();
-        std::thread::scope(|scope| -> Result<()> {
-            let mut handles = Vec::new();
-            for chunk in paths.chunks(paths.len().div_ceil(workers).max(1)) {
-                let blobs = &self.blobs_dir;
-                handles.push(scope.spawn(move || -> Result<_> {
-                    let mut captured = Vec::with_capacity(chunk.len());
-                    let mut deferred = Vec::new();
-                    for abs in chunk {
-                        if is_sqlite_sidecar(abs) {
-                            continue;
-                        }
-                        if is_sqlite_db(abs) || std::fs::metadata(abs).is_ok_and(|m| m.len() > 1_048_576) {
-                            deferred.push(abs);
-                        } else if let Some((meta, _)) = capture_file(abs, blobs, true)? {
-                            captured.push((abs.clone(), meta));
-                        }
-                    }
-                    Ok((captured, deferred))
-                }));
-            }
-            for handle in handles {
-                let (captured, deferred) = handle.join()
-                    .map_err(|_| std::io::Error::other("baseline worker stopped"))??;
-                manifest.extend(captured);
-                serial.extend(deferred);
-            }
-            Ok(())
-        })?;
-        for abs in serial {
+        let mut manifest = capture_tree(&paths, &self.blobs_dir)?;
+        for abs in paths.iter().filter(|p| is_sqlite_db(p)) {
             if let Some((meta, _)) = capture_file(abs, &self.blobs_dir, true)? {
                 manifest.insert(abs.clone(), meta);
             }
@@ -181,7 +161,8 @@ impl SnapshotEngine {
     }
 
     pub fn dirty_count(&self) -> usize {
-        self.dirty_paths.len() + usize::from(self.watch_overflow.load(Ordering::Acquire))
+        self.dirty_paths.len()
+            + usize::from(self.watcher.is_none() || self.watch_overflow.load(Ordering::Acquire))
     }
 
     pub fn checkpoint(
@@ -210,15 +191,33 @@ impl SnapshotEngine {
         explicit_targets: &[PathBuf],
         only_if_changed: bool,
     ) -> Result<Option<CheckpointOutcome>> {
+        // A second turn must not observe a drained queue and a half-updated manifest.
+        let mut retry = self.checkpoint_retry.lock().expect("checkpoint lock poisoned");
+        // If persistence failed, the manifest can already contain the changes.
+        let result = self.capture_checkpoint(turn_id, label, explicit_targets, only_if_changed && !*retry);
+        *retry = result.is_err();
+        if *retry {
+            self.watch_overflow.store(true, Ordering::Release);
+        }
+        result
+    }
+
+    fn capture_checkpoint(
+        &self,
+        turn_id: Option<i64>,
+        label: &str,
+        explicit_targets: &[PathBuf],
+        only_if_changed: bool,
+    ) -> Result<Option<CheckpointOutcome>> {
         let started = Instant::now();
         if only_if_changed && explicit_targets.is_empty() && self.dirty_count() == 0 {
             return Ok(None);
         }
-        let overflowed = self.watch_overflow.swap(false, Ordering::AcqRel);
+        let mut rescan = self.watch_overflow.swap(false, Ordering::AcqRel) || self.watcher.is_none();
 
-        let candidates: Vec<PathBuf> = if overflowed {
+        let mut candidates: Vec<PathBuf> = if rescan {
             self.dirty_paths.clear();
-            walk_workspace(&self.workspace)?
+            Vec::new()
         } else {
             let mut set: HashSet<PathBuf> = HashSet::new();
             let drained: Vec<PathBuf> = self.dirty_paths.iter().map(|r| r.clone()).collect();
@@ -243,14 +242,54 @@ impl SnapshotEngine {
 
         {
             let mut guard = self.manifest.lock().expect("manifest lock poisoned");
-            if overflowed {
-                // Prune files deleted before overflow recovery.
-                let live: HashSet<PathBuf> = candidates.iter().cloned().collect();
-                let before_len = guard.len();
-                guard.retain(|k, _| live.contains(k));
-                if guard.len() != before_len {
-                    any_changed = true;
+            // Some platforms report only the directory itself for a tree move.
+            if !rescan {
+                let mut missing = HashSet::new();
+                let mut directories = HashSet::new();
+                for path in &candidates {
+                    match std::fs::metadata(path) {
+                        Ok(md) if md.is_dir() => {
+                            directories.insert(path.as_path());
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing.insert(path.as_path());
+                        }
+                        Err(e) => return Err(e.into()),
+                        _ => {}
+                    }
                 }
+                // Windows can report parent metadata changes alongside a file edit.
+                // Only newly populated trees and vanished subtrees need a full scan.
+                if !directories.is_empty() || !missing.is_empty() {
+                    for path in guard.keys() {
+                        for parent in path.ancestors().skip(1) {
+                            directories.remove(parent);
+                            if missing.contains(parent) {
+                                rescan = true;
+                                break;
+                            }
+                        }
+                        if rescan || (directories.is_empty() && missing.is_empty()) {
+                            break;
+                        }
+                    }
+                    rescan |= !directories.is_empty();
+                }
+            }
+            if rescan {
+                let live = walk_workspace(&self.workspace)?;
+                let mut fresh = capture_tree(&live, &self.blobs_dir)?;
+                files_hashed = fresh.len();
+                candidates = live.into_iter().filter(|p| is_sqlite_db(p)).collect();
+                for path in &candidates {
+                    if let Some(previous) = guard.get(path) {
+                        fresh.insert(path.clone(), previous.clone());
+                    }
+                }
+                any_changed = fresh.len() != guard.len() || fresh.iter().any(|(p, m)| {
+                    guard.get(p).is_none_or(|old| old.blake3 != m.blake3 || old.readonly != m.readonly)
+                });
+                *guard = fresh;
             }
 
             for abs in candidates {
@@ -466,6 +505,15 @@ fn load_target(
     }
     let workspace = core_store::strip_windows_verbatim(workspace);
     let mut target_manifest: WorkspaceManifest = serde_json::from_str(&target_cp.manifest_json)?;
+    for meta in target_manifest.files.values() {
+        if let Some(pack) = &meta.pack {
+            if meta.is_sqlite || !pack.valid_for(meta.len) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "invalid snapshot pack reference",
+                ).into());
+            }
+        }
+    }
     // Older checkpoints can contain stale database entries and raw WAL files.
     let states: Vec<DbStateEntry> = serde_json::from_str(&target_cp.db_states_json)?;
     for state in states {
@@ -492,40 +540,48 @@ pub fn rollback_to_checkpoint(
     std::fs::create_dir_all(&blobs_dir)?;
     let live_paths = walk_workspace(&workspace)?;
     let mut pre_manifest = WorkspaceManifest::default();
+    for (path, meta) in capture_tree(&live_paths, &blobs_dir)? {
+        pre_manifest.files.insert(rel_string(&workspace, &path), meta);
+    }
     let mut preserved_databases = 0;
     for abs in &live_paths {
-        if is_sqlite_sidecar(abs) {
+        if !is_sqlite_db(abs) {
             continue;
         }
         let rel = rel_string(&workspace, abs);
-        if is_sqlite_db(abs) {
-            // Absence cannot distinguish a skipped baseline from a newly created DB.
-            if !target_manifest.files.contains_key(&rel)
-                || std::fs::metadata(abs)?.len() > DEFAULT_DB_CAP_BYTES
-            {
-                target_manifest.files.remove(&rel);
-                preserved_databases += 1;
+        // Absence cannot distinguish a skipped baseline from a newly created DB.
+        if !target_manifest.files.contains_key(&rel)
+            || std::fs::metadata(abs)?.len() > DEFAULT_DB_CAP_BYTES
+        {
+            target_manifest.files.remove(&rel);
+            preserved_databases += 1;
+            continue;
+        }
+        let reason = match sqlite_online_backup(abs, &blobs_dir, None) {
+            Ok(meta) => {
+                pre_manifest.files.insert(rel, meta);
                 continue;
             }
-            let reason = match sqlite_online_backup(abs, &blobs_dir, None) {
-                Ok(meta) => {
-                    pre_manifest.files.insert(rel, meta);
-                    continue;
-                }
-                Err(reason) => reason,
-            };
-            // Preserve a replaced/corrupt non-SQLite file verbatim before repairing it.
-            let mut header = [0; 16];
-            let mut file = File::open(abs)?;
-            if file.read(&mut header)? == header.len() && &header == b"SQLite format 3\0" {
-                return Err(SnapshotError::DatabaseRestore {
-                    path: abs.clone(),
-                    reason: format!("cannot save the current database before rewind ({reason})"),
-                });
-            }
+            Err(reason) => reason,
+        };
+        // Preserve a replaced/corrupt non-SQLite file verbatim before repairing it.
+        let mut header = [0; 16];
+        let mut file = File::open(abs)?;
+        if file.read(&mut header)? == header.len() && &header == b"SQLite format 3\0" {
+            return Err(SnapshotError::DatabaseRestore {
+                path: abs.clone(),
+                reason: format!("cannot save the current database before rewind ({reason})"),
+            });
         }
         if let Some((meta, _)) = capture_file(abs, &blobs_dir, false)? {
             pre_manifest.files.insert(rel, meta);
+        }
+    }
+    // A damaged pack must fail before deleting new files or changing a database.
+    let mut reader = PackReader::default();
+    for (rel, meta) in &target_manifest.files {
+        if meta.pack.is_some() && !unchanged(pre_manifest.files.get(rel), meta) {
+            reader.read(&blobs_dir, meta)?;
         }
     }
     let pre_id = store.insert_checkpoint(
@@ -586,9 +642,7 @@ pub fn rollback_to_checkpoint(
         }
         // The safety checkpoint already hashed the contents on disk. Leave
         // matching files alone, including any edits made since that scan.
-        if pre_manifest.files.get(rel).is_some_and(|before| {
-            !before.is_sqlite && before.len == meta.len && before.blake3 == meta.blake3
-        }) {
+        if unchanged(pre_manifest.files.get(rel), meta) {
             continue;
         }
         let abs = workspace.join(rel);
@@ -597,7 +651,7 @@ pub fn rollback_to_checkpoint(
             continue;
         }
 
-        let bytes = read_blob(&blobs_dir, &meta.blake3)?;
+        let bytes = reader.read(&blobs_dir, meta)?;
         if let Some(parent) = abs.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -658,9 +712,10 @@ fn walk_workspace(workspace: &Path) -> Result<Vec<PathBuf>> {
         .filter_entry(|entry| !is_ignored_dir_entry(entry.path()))
         .build();
 
-    for entry in walker.flatten() {
+    for entry in walker {
+        let entry = entry.map_err(std::io::Error::other)?;
         let p = entry.path().to_path_buf();
-        if p.is_file() && !has_ignored_component(&p, workspace) {
+        if is_workspace_file(&entry) && !has_ignored_component(&p, workspace) {
             out.insert(p);
         }
     }
@@ -675,14 +730,24 @@ fn walk_workspace(workspace: &Path) -> Result<Vec<PathBuf>> {
         .filter_entry(|entry| !is_ignored_dir_entry(entry.path()))
         .build();
 
-    for entry in force_walker.flatten() {
+    for entry in force_walker {
+        let entry = entry.map_err(std::io::Error::other)?;
         let p = entry.path().to_path_buf();
-        if p.is_file() && !has_ignored_component(&p, workspace) && is_force_included(&p) {
+        if is_force_included(&p) && is_workspace_file(&entry) && !has_ignored_component(&p, workspace) {
             out.insert(p);
         }
     }
 
-    Ok(out.into_iter().collect())
+    let mut paths: Vec<_> = out.into_iter().collect();
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+fn is_workspace_file(entry: &ignore::DirEntry) -> bool {
+    match entry.file_type() {
+        Some(t) if !t.is_symlink() => t.is_file(),
+        _ => entry.path().is_file(),
+    }
 }
 
 fn is_ignored_dir_entry(path: &Path) -> bool {
@@ -800,30 +865,31 @@ fn capture_file(
         };
     }
 
-    let md = std::fs::metadata(abs)?;
-    let len = md.len();
-    let mtime_ms = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let readonly = md.permissions().readonly();
+    let mut file = File::open(abs)?;
+    let md = file.metadata()?;
+    let (meta, bytes) = read_ordinary(&mut file, &md)?;
+    let wrote = write_blob_if_missing(blobs_dir, &meta.blake3, &bytes)?;
+    Ok(Some((meta, wrote)))
+}
 
-    let bytes = std::fs::read(abs)?;
-    let hash = blake3::hash(&bytes).to_hex().to_string();
-    let wrote = write_blob_if_missing(blobs_dir, &hash, &bytes)?;
+fn read_ordinary(file: &mut File, md: &std::fs::Metadata) -> Result<(FileMeta, Vec<u8>)> {
+    let mut bytes = Vec::with_capacity(md.len().min(1_048_576) as usize + 1);
+    file.read_to_end(&mut bytes)?;
+    let meta = FileMeta {
+        blake3: blake3::hash(&bytes).to_hex().to_string(),
+        len: bytes.len() as u64,
+        pack: None,
+        mtime_ms: md.modified().ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64).unwrap_or(0),
+        readonly: md.permissions().readonly(),
+        is_sqlite: false,
+    };
+    Ok((meta, bytes))
+}
 
-    Ok(Some((
-        FileMeta {
-            blake3: hash,
-            len,
-            mtime_ms,
-            readonly,
-            is_sqlite: false,
-        },
-        wrote,
-    )))
+fn unchanged(before: Option<&FileMeta>, target: &FileMeta) -> bool {
+    before.is_some_and(|m| !m.is_sqlite && m.len == target.len && m.blake3 == target.blake3)
 }
 
 fn current_file_matches(abs: &Path, expected: &FileMeta) -> bool {
@@ -894,6 +960,7 @@ fn sqlite_online_backup(
         mtime_ms: core_store::now_ms(),
         readonly: false,
         is_sqlite: true,
+        pack: None,
     })
 }
 
@@ -943,7 +1010,8 @@ fn read_blob(blobs_dir: &Path, hash: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<()> {
+// Return existence from the final link check so preview needs no second stat.
+fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<bool> {
     let rel = abs.strip_prefix(workspace).map_err(|_| {
         SnapshotError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -951,6 +1019,7 @@ fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<()> {
         ))
     })?;
     let mut cur = workspace.to_path_buf();
+    let mut exists = true;
     for comp in rel.components() {
         match comp {
             std::path::Component::Normal(part) => cur.push(part),
@@ -962,16 +1031,19 @@ fn ensure_safe_workspace_target(workspace: &Path, abs: &Path) -> Result<()> {
                 )));
             }
         }
-        if let Ok(md) = std::fs::symlink_metadata(&cur) {
-            if md.file_type().is_symlink() {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) if md.file_type().is_symlink() => {
                 return Err(SnapshotError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlink in rollback path: {}", cur.display()),
                 )));
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => exists = false,
+            Err(e) => return Err(e.into()),
         }
     }
-    Ok(())
+    Ok(exists)
 }
 
 fn remove_workspace_file(abs: &Path) -> bool {
@@ -1021,6 +1093,48 @@ fn rel_string(workspace: &Path, abs: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_watcher_rescans_and_retries_after_failed_walk() {
+        let ws = std::env::temp_dir().join(format!("ag-rescan-{}", Uuid::new_v4()));
+        std::fs::create_dir(&ws).unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let sid = store.start_session("test", &ws).unwrap();
+        let mut engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        engine.watcher = None;
+        engine.dirty_paths.clear();
+        assert!(engine.checkpoint_if_changed(None, "idle", &[]).unwrap().is_none());
+        std::fs::write(ws.join("new.txt"), "first").unwrap();
+        let cp = engine.checkpoint_if_changed(None, "added", &[]).unwrap().unwrap();
+        let (_, _, manifest) = load_target(&store, &ws, cp.checkpoint_id).unwrap();
+        assert!(manifest.files.contains_key("new.txt"));
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(engine.checkpoint_if_changed(None, "missing", &[]).is_err());
+        std::fs::create_dir(&ws).unwrap();
+        let cp = engine.checkpoint_if_changed(None, "retry", &[]).unwrap().unwrap();
+        assert!(load_target(&store, &ws, cp.checkpoint_id).unwrap().2.files.is_empty());
+        std::fs::remove_dir(&ws).unwrap();
+    }
+
+    #[test]
+    fn directory_only_notification_refreshes_nested_files() {
+        let ws = std::env::temp_dir().join(format!("ag-tree-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(ws.join("old")).unwrap();
+        std::fs::write(ws.join("old/item"), "original").unwrap();
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let sid = store.start_session("test", &ws).unwrap();
+        let mut engine = SnapshotEngine::open(ws.clone(), sid, store.clone()).unwrap();
+        // Detach the callback's queue so this test controls which notifications arrive.
+        engine.dirty_paths = Arc::new(DashSet::new());
+        std::fs::rename(ws.join("old"), ws.join("new")).unwrap();
+        engine.dirty_paths.insert(engine.workspace.join("old"));
+        let cp = engine.checkpoint_if_changed(None, "moved", &[]).unwrap().unwrap();
+        let (_, _, manifest) = load_target(&store, &ws, cp.checkpoint_id).unwrap();
+        assert_eq!(manifest.files.len(), 1);
+        assert!(manifest.files.contains_key("new/item"));
+        drop(engine);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 
     #[test]
     fn concurrent_snapshots_can_store_the_same_blob() {

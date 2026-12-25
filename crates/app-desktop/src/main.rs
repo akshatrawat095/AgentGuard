@@ -26,6 +26,7 @@ struct UiState {
 struct BootConfig {
     mode: String,
     session_id: Option<String>,
+    can_approve: bool,
 }
 
 #[derive(Serialize)]
@@ -96,6 +97,7 @@ fn get_boot_config(state: State<'_, UiState>) -> BootConfig {
     BootConfig {
         mode: state.mode.clone(),
         session_id: state.session_id.clone(),
+        can_approve: !state.ui_auth_token.is_empty(),
     }
 }
 
@@ -160,6 +162,9 @@ async fn resolve_approval(
     id: String,
     action: JsApprovalAction,
 ) -> Result<(), String> {
+    if state.ui_auth_token.is_empty() {
+        return Err("Respond in the approval window or terminal opened by this run.".into());
+    }
     let mapped = match action {
         JsApprovalAction::AllowOnce => IpcApprovalAction::AllowOnce,
         JsApprovalAction::AllowReadOnlyForHost => IpcApprovalAction::AllowReadOnlyForHost,
@@ -178,11 +183,11 @@ async fn resolve_approval(
     .await
     .map_err(|e| e.to_string())?;
 
-    if let IpcResponse::Error { message, .. } = resp {
-        return Err(message);
+    match resp {
+        IpcResponse::Ok { .. } => Ok(()),
+        IpcResponse::Error { message, .. } => Err(message),
+        _ => Err("Unexpected approval response".into()),
     }
-
-    Ok(())
 }
 
 #[tauri::command]

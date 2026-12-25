@@ -483,6 +483,11 @@ pub fn looks_like_llm_completion_json(body: &[u8]) -> bool {
         || val.get("choices").and_then(|v| v.as_array()).is_some()
         || val.get("output").and_then(|v| v.as_array()).is_some()
         || val.get("candidates").and_then(|v| v.as_array()).is_some()
+        // Native Ollama generate and plain chat completions have no tool calls.
+        || (val.get("done").and_then(Value::as_bool) == Some(true)
+            && val.get("model").is_some_and(Value::is_string)
+            && (val.get("response").is_some_and(Value::is_string)
+                || val.pointer("/message/role").and_then(Value::as_str) == Some("assistant")))
         || val
             .get("message")
             .and_then(|m| m.get("tool_calls"))
@@ -668,6 +673,22 @@ mod tests {
         }
         assert!(saw_snap);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_ollama_json_records_plain_completions() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let sid = store.start_session("test", std::path::Path::new(".")).unwrap();
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        let body = br#"{"model":"local","response":"21","done":true,"prompt_eval_count":8,"eval_count":2}"#;
+        assert!(looks_like_llm_completion_json(body));
+        let id = store.start_turn(&sid, 1, "ollama").unwrap();
+        tap_json_turn_payload(id, 1, "ollama", &sid, &store, None, &tx, body);
+        assert_eq!(store.reported_usage(&sid).unwrap(), (Some(10), 1));
+        assert!(looks_like_llm_completion_json(
+            br#"{"model":"local","message":{"role":"assistant","content":"hi"},"done":true}"#
+        ));
+        assert!(!looks_like_llm_completion_json(br#"{"model":"local","done":true}"#));
     }
 
     #[test]

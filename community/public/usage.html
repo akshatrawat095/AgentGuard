@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monthly usage · AgentGuard</title>
+<style>
+body{background:#fcf8f2;color:#302019;font:17px/1.6 system-ui;margin:7vh auto;padding:0 6%;max-width:680px}
+a,strong,output{color:#16666d}h1{font: bold clamp(32px,6vw,48px)/1.1 Georgia}
+output{display:block;font:bold 68px Georgia}section{padding:24px 0;border-block:1px solid #d8c9b8}
+code{background:#ede2d4;padding:3px 6px}li{margin:8px 0}
+</style></head><body>
+<a href="/">AgentGuard community</a>
+<h1>Monthly active installations</h1>
+<section aria-live="polite"><output id="total">…</output><strong id="period">Checking this month’s count</strong></section>
+<p>Each opted-in AgentGuard data directory counts once per UTC month after a successful supervised run. Multiple devices and resets can count separately. This is a self-reported measure of activity. It cannot establish how many individual people use AgentGuard.</p>
+<p>Reporting is off by default. Builds with usage reporting support <code>agentguard usage enable</code> and <code>agentguard usage disable</code>.</p>
+<p>The CLI sends a random monthly identifier and month. The counter keeps a hash for deduplication, replacing previous hashes with totals on the next active month’s first submission. The hosting provider may log connection data such as IP addresses.</p>
+<ul id="history"></ul>
+<script>
+fetch("/api/usage").then(r=>{if(!r.ok)throw Error();return r.json()}).then(data=>{
+  document.querySelector("#total").textContent=data.activeInstallations.toLocaleString();
+  document.querySelector("#period").textContent=data.month+" UTC · opted-in installations";
+  for(const [month,n] of Object.entries(data.totals).sort().reverse()){
+    if(month===data.month) continue;
+    const row=document.createElement("li");
+    row.textContent=month+" · "+n.toLocaleString();
+    document.querySelector("#history").append(row);
+  }
+}).catch(()=>{document.querySelector("#period").textContent="Count temporarily unavailable. Please try again later."});
+</script></body></html>

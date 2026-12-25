@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Keep approval controls in the original session, handle expired requests and ignore late refreshes after decisions.
+- Restore moved folders and rescan if the filesystem watcher fails. Small files in large workspaces can share compressed snapshot packs. Earlier versions cannot restore these new packs.
+- Count ordinary Ollama responses in the session activity report.
+- Add optional monthly installation counts, disabled by default. Use `agentguard usage status` to inspect your setting.
+- Exercise desktop startup, recovery and approval handling in validation workflows.
+
 ## [0.1.4] - 2026-12-19
 
 ### Recovery and session controls

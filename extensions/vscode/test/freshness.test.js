@@ -15,8 +15,9 @@ test('review of a real Rust workspace detects stale code, skips and failed tests
   // Give each run a separate test binary so Windows need not replace a
   // recently executed file while a previous process handle is closing.
   async function fixture(name) {
+    // TMPDIR may be inside the AgentGuard checkout during local validation.
     await fs.writeFile(path.join(cwd, 'Cargo.toml'),
-      '[package]\nname="' + name + '"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="test.rs"\n');
+      '[workspace]\n[package]\nname="' + name + '"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="test.rs"\n');
     run('cargo', ['generate-lockfile', '--offline']);
   }
   const source = path.join(cwd, 'test.rs');
