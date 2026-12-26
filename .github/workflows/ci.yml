@@ -66,14 +66,19 @@ jobs:
             libayatana-appindicator3-dev \
             libwebkit2gtk-4.1-dev \
             libxdo-dev \
+            xvfb xauth \
             libssl-dev \
             pkg-config
 
       - name: Build Tauri frontend bundle
         working-directory: crates/app-desktop
         run: |
-          npm ci || npm install
+          npm ci
           npm run build
+
+      - name: Check desktop approvals across sessions in Chrome
+        if: matrix.target == 'windows-x64'
+        run: node crates/app-desktop/approval-smoke.mjs
 
       - name: Run workspace unit & integration tests
         run: cargo test --locked --workspace
@@ -90,6 +95,9 @@ jobs:
         run: node --test extensions/vscode/test/*.test.js
         shell: bash
 
+      - name: Verify monthly usage deduplication and privacy
+        run: node --test community/usage.test.js
+
       - name: Verify crates.io packages
         if: matrix.target == 'linux-x64'
         run: |
@@ -98,6 +106,16 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --locked --release --workspace
+
+      - name: Start the native desktop and verify WebView IPC
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a python3 scripts/check_desktop_unix.py target/release/agentguard-ui
+          else
+            python3 scripts/check_desktop_unix.py target/release/agentguard-ui
+          fi
 
       - name: Verify release CLI recovery, workspace locks, hooks and budgets
         shell: bash
@@ -111,6 +129,7 @@ jobs:
           "$python_bin" scripts/recovery_demo.py "$cli"
           "$python_bin" scripts/stress_local.py "$cli" mask
           "$python_bin" scripts/stress_local.py "$cli" crash
+          "$python_bin" scripts/stress_local.py "$cli" move
           "$python_bin" scripts/stress_local.py "$cli" parallel
           "$python_bin" scripts/stress_local.py "$cli" cycles --count 20
           "$python_bin" scripts/stress_local.py "$cli" files --count 1000

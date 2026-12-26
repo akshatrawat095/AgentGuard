@@ -102,6 +102,8 @@ export type ApprovalAction =
 
 interface GuardState {
   mode: UiMode;
+  canApprove: boolean;
+  approvalError: { id: string; message: string } | null;
   activeSessions: number;
   sessions: SessionRecord[];
   selectedSessionId: string | null;
@@ -117,8 +119,17 @@ interface GuardState {
   rewindTo: (checkpointId: number | null, turnId: number | null, workspace: string) => Promise<void>;
 }
 
+// A slow status response must never undo a newer decision or stream event.
+let statusSequence = 0;
+let appliedStatus = 0;
+let timelineSequence = 0;
+let appliedTimeline = 0;
+const deciding = new Set<string>();
+
 export const useGuardStore = create<GuardState>((set, get) => ({
   mode: "mission-control",
+  canApprove: false,
+  approvalError: null,
   activeSessions: 0,
   sessions: [],
   selectedSessionId: null,
@@ -128,8 +139,8 @@ export const useGuardStore = create<GuardState>((set, get) => ({
   statusMessage: null,
 
   init: async () => {
-    const boot = await invoke<{ mode: UiMode; session_id: string | null }>("get_boot_config");
-    set({ mode: boot.mode, selectedSessionId: boot.session_id });
+    const boot = await invoke<{ mode: UiMode; session_id: string | null; can_approve: boolean }>("get_boot_config");
+    set({ mode: boot.mode, selectedSessionId: boot.session_id, canApprove: boot.can_approve });
 
     await listen<{
       event: string;
@@ -146,6 +157,7 @@ export const useGuardStore = create<GuardState>((set, get) => ({
       client_timed_out?: boolean;
     }>("ag-stream-event", async (e) => {
       const payload = e.payload;
+      if (payload.event.startsWith("approval_")) appliedStatus = ++statusSequence;
       if (payload.event === "approval_required" && payload.id) {
         const nextPrompt: PendingPrompt = {
           id: payload.id,
@@ -185,12 +197,15 @@ export const useGuardStore = create<GuardState>((set, get) => ({
   },
 
   refreshStatus: async () => {
+    const sequence = ++statusSequence;
     const st = await invoke<{
       active_sessions: number;
       sessions: SessionRecord[];
       pending: PendingPrompt[];
       security_events: SecurityEvent[];
     }>("fetch_status");
+    if (sequence < appliedStatus) return;
+    appliedStatus = sequence;
 
     const now = Date.now();
     const withTs = st.pending.map((p) => ({
@@ -199,7 +214,7 @@ export const useGuardStore = create<GuardState>((set, get) => ({
     }));
 
     const curSelected = get().selectedSessionId;
-    const nextSelected = curSelected ?? st.sessions[0]?.id ?? null;
+    const nextSelected = curSelected ?? withTs[0]?.session_id ?? st.sessions[0]?.id ?? null;
 
     set({
       activeSessions: st.active_sessions,
@@ -215,33 +230,61 @@ export const useGuardStore = create<GuardState>((set, get) => ({
   },
 
   selectSession: async (id: string) => {
-    set({ selectedSessionId: id });
+    const sequence = ++timelineSequence;
+    set((s) => ({ selectedSessionId: id, timeline: s.timeline?.session.id === id ? s.timeline : null }));
     const tl = await invoke<SessionTimeline | null>("fetch_timeline", { sessionId: id });
-    set({ timeline: tl });
+    if (get().selectedSessionId === id && sequence > appliedTimeline) {
+      appliedTimeline = sequence;
+      set({ timeline: tl });
+    }
   },
 
   resolveApproval: async (id: string, action: ApprovalAction) => {
-    await invoke("resolve_approval", { id, action });
+    const prompt = get().pending.find(p => p.id === id);
+    if (!get().canApprove || deciding.has(id) || !prompt) return;
+    deciding.add(id);
+    set({ approvalError: null });
+    try {
+      await invoke("resolve_approval", { id, action });
+    } catch (error) {
+      set({ approvalError: { id, message: String(error) } });
+      await get().refreshStatus().catch(() => undefined);
+      return;
+    } finally {
+      deciding.delete(id);
+    }
+    appliedStatus = ++statusSequence;
     set((s) => ({
       pending: s.pending.filter((p) => p.id !== id),
     }));
-    await get().refreshStatus();
+    await get().refreshStatus().catch(() => set({ statusMessage: "Decision sent. Refresh to update." }));
+    // IPC acknowledges the decision before the proxy commits the HTTP row.
+    // Never replay the action or switch back to a session the user has left.
+    if (get().mode === "mission-control" && !prompt.client_timed_out) {
+      const sid = prompt.session_id;
+      window.setTimeout(() => {
+        if (get().selectedSessionId === sid) {
+          void get().selectSession(sid).catch(() => set({ statusMessage: "Refresh to update the timeline." }));
+        }
+      }, 600);
+    }
   },
 
   preApproveRetry: async (prompt: PendingPrompt) => {
-    await invoke("add_host_rule", {
-      host: prompt.host,
-      method: prompt.method,
-      action: "allow",
-    });
-    await invoke("resolve_approval", { id: prompt.id, action: "block_and_mock403" }).catch(
-      () => undefined
-    );
-    set((s) => ({
-      pending: s.pending.filter((p) => p.id !== prompt.id),
-      statusMessage: `Pre-approved ${prompt.method} ${prompt.host} for retry`,
-    }));
-    await get().refreshStatus();
+    const { id, host, method } = prompt;
+    if (!get().canApprove || deciding.has(id) || !get().pending.some(p => p.id === id && p.client_timed_out)) return;
+    deciding.add(id);
+    set({ approvalError: null });
+    try {
+      await invoke("add_host_rule", { host, method, action: "allow" });
+    } catch (error) {
+      set({ approvalError: { id, message: String(error) } });
+      return;
+    } finally {
+      deciding.delete(id);
+    }
+    set({ statusMessage: `Pre-approved ${method} ${host} for retry` });
+    await get().resolveApproval(id, "block_and_mock403");
   },
 
   rewindTo: async (checkpointId, turnId, workspace) => {

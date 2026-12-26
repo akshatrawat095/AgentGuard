@@ -156,12 +156,16 @@ agentguard preview --activity
 agentguard status
 agentguard rules
 agentguard checkpoints
-agentguard ui   # requires the desktop console
+agentguard ui   # inspect sessions, respond to approvals in the original run
 ```
+
+In a local build with the desktop app, `agentguard run --mission-control -- codex` opens the full console on the first approval. Only the window launched by that run receives its approval credentials. A separate `agentguard ui` window can view the request and select its session.
 
 To restore a checkpoint, run `agentguard rewind 1` from the original workspace root, replacing `1` with the ID from `agentguard checkpoints`. The equivalent command is `agentguard rollback --checkpoint 1`. Use `--workspace` to specify the original root explicitly. AgentGuard checks the workspace before making changes.
 
 **Rewind can remove ordinary files created after the checkpoint**, including files you created yourself. Save any work you want to keep first.
+
+**Checkpoint compatibility in this checkout.** For workspaces with at least 256 files, the new snapshot engine can store small files together in compressed packs. It still reads older checkpoints. Keep the CLI and desktop app on the same build. Older releases cannot restore packed checkpoints, including safety checkpoints made during rewind.
 
 Rewind uses SQLite’s backup API to restore live databases. Idle connections can stay open. A reader already inside a transaction sees its previous snapshot until that transaction ends. If a writer blocks the restore, finish its transaction and retry the same checkpoint. Rewind stops before changing ordinary files if it cannot back up or restore a live database.
 
@@ -383,6 +387,14 @@ Before removing AgentGuard, stop active sessions and save any checkpoints or con
 Deleting `~/.agentguard` also removes local history, snapshots, and MCP configuration backups.
 
 ## Community feedback
+
+### Optional monthly usage count
+
+The [public dashboard](https://agentguard-community.vercel.app/usage.html) counts opted-in installations with a successful supervised run during a UTC month. This feature is in the development build and **off by default**. Check with `agentguard usage status`, opt in with `agentguard usage enable`, or stop and erase the local ID with `agentguard usage disable`.
+
+The CLI sends only the month and a random monthly ID over HTTPS. It skips reporting when `CI` or `DO_NOT_TRACK` is set. An unsuccessful submission may retry on the next active day. The service stores hashes privately for deduplication and retains only counts for earlier months once the next active month begins. The host may process IP addresses in connection logs. Disabling reporting does not subtract an earlier count.
+
+One data directory counts once per month. Reinstalling with fresh data, resetting consent or using multiple devices can add counts. Shared accounts can undercount. Public submissions can be automated, so this is an estimate of adoption.
 
 Would you use AgentGuard again? [Share a public review](https://github.com/akshatrawat095/AgentGuard/discussions/1), [suggest a feature](https://github.com/akshatrawat095/AgentGuard/discussions/categories/ideas), or [ask a question](https://github.com/akshatrawat095/AgentGuard/discussions/categories/q-a). For security concerns, follow the [private reporting instructions](SECURITY.md).
 

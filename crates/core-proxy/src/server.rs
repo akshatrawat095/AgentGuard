@@ -102,6 +102,24 @@ impl ApprovalRegistry {
         self.pending.iter().map(|e| e.info.clone()).collect()
     }
 
+    async fn wait_for_decision(
+        &self,
+        id: &str,
+        mut rx: oneshot::Receiver<ApprovalAction>,
+        timeout_ms: Option<u64>,
+    ) -> ApprovalAction {
+        if let Some(ms) = timeout_ms {
+            tokio::select! {
+                result = &mut rx => return result.unwrap_or(ApprovalAction::BlockAndMock403),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
+                    // Compete for the same entry as a click. Only the winner sends a decision.
+                    self.resolve(id, ApprovalAction::BlockAndMock403);
+                }
+            }
+        }
+        rx.await.unwrap_or(ApprovalAction::BlockAndMock403)
+    }
+
     pub fn resolve(&self, id: &str, action: ApprovalAction) -> bool {
         let Some((_, mut entry)) = self.pending.remove(id) else {
             return false;
@@ -1602,13 +1620,9 @@ async fn await_user_approval(
         events: ctx.events.clone(),
     };
 
-    let resolution = match ctx.auto_prompt_timeout_ms {
-        Some(ms) => tokio::select! {
-            res = rx => res.unwrap_or(ApprovalAction::BlockAndMock403),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => ApprovalAction::BlockAndMock403,
-        },
-        None => rx.await.unwrap_or(ApprovalAction::BlockAndMock403),
-    };
+    let resolution = ctx.approvals
+        .wait_for_decision(&approval_id, rx, ctx.auto_prompt_timeout_ms)
+        .await;
     guard.disarm();
     let _ = ctx.events.send(ProxyEvent::ApprovalResolved {
         id: approval_id,
@@ -1833,6 +1847,34 @@ mod tests {
     use core_vault::{IsolationMode, Vault};
     use std::sync::atomic::AtomicBool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn expired_or_answered_prompts_do_not_reappear_on_refresh() {
+        let registry = ApprovalRegistry::default();
+        for clicked in [false, true] {
+            let (tx, rx) = oneshot::channel();
+            registry.insert(PendingApprovalInfo {
+                id: "test".into(),
+                session_id: "python".into(),
+                method: "POST".into(),
+                host: "test.invalid".into(),
+                path: "/".into(),
+                reason: "test".into(),
+                secret_hits: 0,
+                created_at_ms: 0,
+                client_timed_out: false,
+            }, tx);
+            let expected = if clicked {
+                assert!(registry.resolve("test", ApprovalAction::AllowOnce));
+                ApprovalAction::AllowOnce
+            } else {
+                ApprovalAction::BlockAndMock403
+            };
+            assert_eq!(registry.wait_for_decision("test", rx, Some(1)).await, expected);
+            assert!(registry.list_pending().is_empty());
+            assert!(!registry.resolve("test", ApprovalAction::AllowOnce));
+        }
+    }
 
     #[tokio::test]
     async fn local_llm_reverse_proxy_redacts_secrets_and_taps_sse_and_ndjson() {

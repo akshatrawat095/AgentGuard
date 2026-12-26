@@ -84,6 +84,22 @@ while not (root / 'finish').exists() and time.monotonic() < until:
                 require(not any(codes), "Session failed")
             if strict:
                 require(secret.read_bytes() == original, "Original environment file not recovered")
+        elif case == "move":
+            old = ws / "before"
+            new = ws / "after"
+            old.mkdir()
+            for i in range(300):
+                (old / str(i)).write_text(str(i))
+            cli("run", "--no-ui", "--", sys.executable, "-c",
+                "from pathlib import Path; Path('before').rename('after')")
+            checkpoints = json.loads(cli("preview", "--json"))
+            require(len(checkpoints) >= 2, "Directory move did not create a checkpoint")
+            ids = sorted(cp["id"] for cp in checkpoints)
+            for target, wanted, other in [(ids[0], old, new), (ids[-1], new, old)]:
+                cli("rewind", str(target))
+                require(not other.exists() or not any(other.iterdir()), "Stale directory contents")
+                for i in range(300):
+                    require((wanted / str(i)).read_text() == str(i), f"Lost moved file {i}")
         elif case == "soak":
             # Keep a single supervisor alive. Overwrite one small file per minute
             # so storage stays bounded even when the session runs overnight.
@@ -186,7 +202,7 @@ while True:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("case", choices=["mask", "crash", "parallel", "cycles", "files", "soak"])
+    parser.add_argument("case", choices=["mask", "crash", "parallel", "cycles", "files", "soak", "move"])
     parser.add_argument("--count", type=int, help="Iterations, files or seconds for soak")
     args = parser.parse_args()
     count = args.count if args.count is not None else {"parallel": 10, "cycles": 1000, "files": 100000, "soak": 86400}.get(args.case, 1)

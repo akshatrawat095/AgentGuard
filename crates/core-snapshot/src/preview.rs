@@ -19,7 +19,7 @@ pub fn checkpoint_text(store: &Store, workspace: &Path, id: i64, rel: &str) -> R
     {
         return Err(Error::new(ErrorKind::InvalidInput, "diff unavailable for this file").into());
     }
-    let bytes = read_blob(&core_store::blobs_dir(), &meta.blake3)?;
+    let bytes = PackReader::default().read(&core_store::blobs_dir(), meta)?;
     if bytes.contains(&0) || blake3::hash(&bytes).to_hex().as_str() != meta.blake3 {
         return Err(Error::new(ErrorKind::InvalidData, "binary or damaged checkpoint").into());
     }
@@ -70,14 +70,15 @@ pub fn preview_checkpoint(
     plan.preserve_databases.sort();
     let blobs = core_store::blobs_dir();
     let entries: Vec<_> = target.files.into_iter().collect();
-    if entries.len() < 256 {
+    let concurrency = packs::scan_workers(entries.len());
+    if concurrency == 1 {
         compare_entries(&workspace, &blobs, &entries, &mut plan)?;
     } else {
         // Each chunk is in path order. Join in the same order so repeated
         // previews are deterministic even when the workers finish out of order.
         std::thread::scope(|scope| -> Result<()> {
             let mut workers = Vec::new();
-            for chunk in entries.chunks(entries.len().div_ceil(8)) {
+            for chunk in entries.chunks(entries.len().div_ceil(concurrency)) {
                 let (root, store) = (&workspace, &blobs);
                 workers.push(scope.spawn(move || -> Result<_> {
                     let mut part = RewindPreview::default();
@@ -107,18 +108,19 @@ fn compare_entries(
 ) -> Result<()> {
     for (rel, meta) in entries {
         let path = workspace.join(rel);
-        ensure_safe_workspace_target(workspace, &path)?;
+        let exists = ensure_safe_workspace_target(workspace, &path)?;
         let group = if meta.is_sqlite || is_sqlite_db(&path) {
             &mut plan.restore_databases
-        } else if !path.try_exists()? {
+        } else if !exists {
             &mut plan.recreate
         } else if current_file_matches(&path, meta) {
             continue;
         } else {
             &mut plan.replace
         };
-        if !blob_path(blobs, &meta.blake3).is_file() {
-            return Err(SnapshotError::MissingBlob(meta.blake3.clone()));
+        let hash = meta.storage_hash();
+        if !blob_path(blobs, hash).is_file() {
+            return Err(SnapshotError::MissingBlob(hash.to_owned()));
         }
         group.push(rel.clone());
     }

@@ -76,25 +76,42 @@ jobs:
       - name: Build Tauri frontend bundle
         working-directory: crates/app-desktop
         run: |
-          npm ci || npm install
+          npm ci
           npm run build
 
+      - name: Check desktop approval decisions and session isolation
+        if: matrix.target == 'windows-x64'
+        run: node crates/app-desktop/approval-smoke.mjs
+
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Check headless Linux CLI (no tray/GTK deps)
         if: matrix.target == 'linux-x64'
-        run: cargo check -p agentguard-cli --no-default-features
+        run: cargo check --locked -p agentguard-cli --no-default-features
 
       - name: Build release binaries
-        run: cargo build --release --workspace
+        run: cargo build --locked --release --workspace
+
+      - name: Verify recovery with the optimized CLI before packaging
+        shell: bash
+        run: |
+          cli=target/release/agentguard
+          python_bin=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cli+=.exe
+            python_bin=python
+          fi
+          "$python_bin" scripts/stress_local.py "$cli" mask
+          "$python_bin" scripts/stress_local.py "$cli" move
+          "$python_bin" scripts/stress_local.py "$cli" cycles --count 20
 
       - name: Package Linux archives
         if: matrix.target == 'linux-x64'
         run: |
           mkdir -p dist-pkg
           tar -czf "dist-pkg/agentguard-linux-x86_64.tar.gz" -C target/release agentguard agentguard-ui
-          cargo build --release -p agentguard-cli --no-default-features
+          cargo build --locked --release -p agentguard-cli --no-default-features
           tar -czf "dist-pkg/agentguard-cli-linux-x86_64.tar.gz" -C target/release agentguard
 
       - name: Package macOS archive

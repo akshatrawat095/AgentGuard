@@ -6,6 +6,7 @@ const HUD_KEY_GRACE_MS = 400;
 
 export function ToastHud() {
   const pending = useGuardStore((s) => s.pending);
+  const approvalError = useGuardStore((s) => s.approvalError);
   const resolveApproval = useGuardStore((s) => s.resolveApproval);
   const preApproveRetry = useGuardStore((s) => s.preApproveRetry);
   const active: PendingPrompt | undefined = pending[0];
@@ -138,7 +139,11 @@ export function ToastHud() {
           <span className="w-12 shrink-0 text-[11px] font-semibold uppercase tracking-wider text-[#6D5448]">
             Rule
           </span>
-          {active.secret_hits > 0 ? (
+          {approvalError?.id === active.id ? (
+            <span role="alert" className="text-xs text-[#B02531] truncate" title={approvalError.message}>
+              Decision failed. {approvalError.message}
+            </span>
+          ) : active.secret_hits > 0 ? (
             <span className="text-[12px] font-semibold text-[#B02531] truncate">
               {active.secret_hits} secret pattern intercepted
             </span>

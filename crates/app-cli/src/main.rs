@@ -1,6 +1,7 @@
 mod activity;
 mod editor;
 mod policy;
+mod usage;
 
 #[cfg(feature = "tray")]
 mod tray;
@@ -36,6 +37,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Control optional monthly installation counting. Off by default.
+    Usage {
+        #[command(subcommand)]
+        action: usage::Action,
+    },
     /// Validate a team policy. Optionally activate a version in a managed directory.
     TeamPolicy {
         file: PathBuf,
@@ -60,6 +66,9 @@ enum Commands {
         /// Disable spawning the session-scoped Tauri approval toast even if available.
         #[arg(long)]
         no_ui: bool,
+        /// Open the session's Mission Control for approvals instead of the compact toast.
+        #[arg(long, conflicts_with_all = ["no_ui", "interactive"])]
+        mission_control: bool,
         /// Prompt directly on stderr/tty for mid-flight approval pauses (1/2/3/k).
         #[arg(long)]
         interactive: bool,
@@ -165,7 +174,7 @@ enum Commands {
     Daemon,
     /// Run the pure-Rust system tray beacon and background IPC service.
     Tray,
-    /// Open the Mission Control desktop window.
+    /// Inspect sessions. For approvals use run --mission-control.
     Ui {
         #[arg(long)]
         session: Option<String>,
@@ -285,7 +294,7 @@ fn main() -> Result<()> {
 
     let cli = Cli::parse();
     // Inspecting history must never trigger an unrelated vault restore.
-    if !matches!(&cli.cmd, Some(Commands::Preview { .. } | Commands::TeamPolicy { .. })) {
+    if !matches!(&cli.cmd, Some(Commands::Preview { .. } | Commands::TeamPolicy { .. } | Commands::Usage { .. })) {
         let recovered = recover_pending_sessions().context("could not recover a pending environment file")?;
         if recovered > 0 {
             eprintln!("[agentguard] recovered {recovered} orphaned .env vault session(s)");
@@ -303,6 +312,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     match cmd {
+        Commands::Usage { action } => usage::configure(action),
         Commands::TeamPolicy { file, workspace, activate_in } => {
             let root = workspace.unwrap_or(std::env::current_dir()?).canonicalize()?;
             policy::manage(&file, &root, activate_in.as_deref())
@@ -312,6 +322,7 @@ fn main() -> Result<()> {
             force_tracked,
             sandbox,
             no_ui,
+            mission_control,
             interactive,
             workspace,
             max_seconds,
@@ -325,6 +336,7 @@ fn main() -> Result<()> {
             force_tracked,
             sandbox,
             no_ui,
+            mission_control,
             interactive,
             workspace,
             policy::Policy::load(policy.as_deref(), max_seconds, write_path)?.with_team(exclusive)?,
@@ -372,6 +384,7 @@ async fn cmd_run(
     force_tracked: bool,
     sandbox: bool,
     no_ui: bool,
+    mission_control: bool,
     interactive: bool,
     workspace: Option<PathBuf>,
     policy: policy::Policy,
@@ -456,10 +469,7 @@ async fn cmd_run(
             }
         }
     };
-    let ipc_ep = ipc_srv
-        .as_ref()
-        .map(|s| s.endpoint.clone())
-        .unwrap_or(default_ep);
+    let ipc_ep = ipc_srv.as_ref().map(|s| s.endpoint.clone());
 
     let ui_toast_child: Arc<std::sync::Mutex<Option<std::process::Child>>> =
         Arc::new(std::sync::Mutex::new(None));
@@ -499,14 +509,13 @@ async fn cmd_run(
                         approvals.resolve(&info.id, decision.unwrap_or(ApprovalAction::BlockAndMock403));
                         continue;
                     }
-                    // Lazy-spawn the Tauri Toast HUD only on the first outbound approval pause (zero WebView at idle).
-                    let toast_active = if !no_ui {
-                        ensure_toast_ui_running(&ui_child_for_ev, &ui_ep, &ui_tok)
-                    } else {
-                        false
-                    };
+                    // Only a server owned by this run can authenticate its approval window.
+                    let ui_active = !no_ui && ui_ep.as_deref().is_some_and(|ep| {
+                        ensure_approval_ui_running(&ui_child_for_ev, ep, &ui_tok,
+                            mission_control.then_some(info.session_id.as_str()))
+                    });
                     let pal = AnsiPalette::stderr();
-                    if interactive || no_ui || !toast_active {
+                    if interactive || !ui_active {
                         eprintln!(
                             "\n{} PAUSED {} https://{}{} ({})",
                             pal.crimson_bold("◧"),
@@ -730,6 +739,7 @@ async fn cmd_run(
     if exit_code != 0 {
         std::process::exit(exit_code);
     }
+    usage::after_success().await;
     Ok(())
 }
 
@@ -1734,10 +1744,11 @@ fn has_live_toast_ui(ui_child: &Arc<std::sync::Mutex<Option<std::process::Child>
     false
 }
 
-fn ensure_toast_ui_running(
+fn ensure_approval_ui_running(
     ui_child: &Arc<std::sync::Mutex<Option<std::process::Child>>>,
     ui_ep: &str,
     ui_tok: &str,
+    console_session: Option<&str>,
 ) -> bool {
     let Ok(mut guard) = ui_child.lock() else {
         return false;
@@ -1749,11 +1760,13 @@ fn ensure_toast_ui_running(
         return true;
     }
     if let Some(ui_bin) = find_ui_binary() {
-        if let Ok(spawned) = spawn_ui_process(
-            &ui_bin,
-            &["--mode=toast".into(), "--endpoint".into(), ui_ep.to_string()],
-            ui_tok,
-        ) {
+        let mut args = vec!["--endpoint".to_string(), ui_ep.to_string()];
+        if let Some(id) = console_session {
+            args.extend(["--mode=mission-control".into(), format!("--session={id}")]);
+        } else {
+            args.push("--mode=toast".into());
+        }
+        if let Ok(spawned) = spawn_ui_process(&ui_bin, &args, ui_tok) {
             *guard = Some(spawned);
             return true;
         }
@@ -1797,6 +1810,20 @@ fn cmd_ui(session: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mission_control_uses_a_single_approval_channel() {
+        assert!(matches!(
+            Cli::try_parse_from(["agentguard", "run", "--mission-control", "--", "codex"])
+                .unwrap().cmd,
+            Some(Commands::Run { mission_control: true, .. })
+        ));
+        for other in ["--no-ui", "--interactive"] {
+            assert!(Cli::try_parse_from([
+                "agentguard", "run", "--mission-control", other, "--", "codex"
+            ]).is_err());
+        }
+    }
 
     #[test]
     fn cli_supports_rewind_alias_positional_id_and_claude_default_hook() {
