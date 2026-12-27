@@ -1081,7 +1081,7 @@ async fn cmd_hook(sub: HookCommands) -> Result<()> {
                     let mut file = std::fs::File::create_new(&path)
                         .context("Cannot create .cursor/hooks.json. For existing hooks, merge the AgentGuard preToolUse entry manually.")?;
                     serde_json::to_writer_pretty(&mut file, &config)?;
-                    println!("Created {}. Ensure AgentGuard 0.1.4 is on Cursor's PATH.", path.display());
+                    println!("Created {}. Ensure AgentGuard 0.1.4 or later is on Cursor's PATH.", path.display());
                 }
                 HookTarget::Antigravity => {
                     let path = ws.join(".agents").join("hooks.json");

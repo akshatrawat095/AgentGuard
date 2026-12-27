@@ -2,7 +2,7 @@
   <id>io.github.akshatrawat095.agentguard</id>
   <name>AgentGuard Checkpoints</name>
   <vendor>Akshat Rawat</vendor>
-  <version>0.1.4</version>
+  <version>0.1.5</version>
   <idea-version since-build="243"/>
   <depends>com.intellij.modules.platform</depends>
   <description>List local checkpoints and preview a rewind for the current project.</description>

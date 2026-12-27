@@ -167,7 +167,7 @@ To restore a checkpoint, run `agentguard rewind 1` from the original workspace r
 
 **Diagnosing slow starts.** Set `AGENTGUARD_TIMINGS=1` in the environment before running `agentguard run` to print local snapshot timings to standard error. The breakdown includes directory traversal, file capture, SQLite backup and the initial checkpoint. The initial snapshot total includes the checkpoint. Unset the variable to turn this off.
 
-**Checkpoint compatibility in this checkout.** For workspaces with at least 256 files, the new snapshot engine can store small files together in compressed packs. It still reads older checkpoints. Keep the CLI and desktop app on the same build. Older releases cannot restore packed checkpoints, including safety checkpoints made during rewind.
+**Checkpoint compatibility in v0.1.5.** For workspaces with at least 256 files, the new snapshot engine can store small files together in compressed packs. It still reads older checkpoints. Keep the CLI and desktop app on the same build. Older releases cannot restore packed checkpoints, including safety checkpoints made during rewind.
 
 Rewind uses SQLite’s backup API to restore live databases. Idle connections can stay open. A reader already inside a transaction sees its previous snapshot until that transaction ends. If a writer blocks the restore, finish its transaction and retry the same checkpoint. Rewind stops before changing ordinary files if it cannot back up or restore a live database.
 
@@ -278,7 +278,7 @@ The installer provides `agentguard`. Any shortcut such as `codex-guarded` needs 
 
 MCP wrapping and hooks do not intercept ordinary editor saves. A checkpoint can still include changes made by an editor in the same workspace during a supervised session.
 
-The [experimental JetBrains plugin](extensions/jetbrains/README.md) shows checkpoint history and previews saved files. Apply a rewind from the CLI. Both editor extensions require a separate build from source and the 0.1.4 CLI.
+The [experimental JetBrains plugin](extensions/jetbrains/README.md) shows checkpoint history and previews saved files. Apply a rewind from the CLI. Both editor extensions require a separate build from source and the matching 0.1.5 CLI.
 
 ### Local models and other runtimes
 

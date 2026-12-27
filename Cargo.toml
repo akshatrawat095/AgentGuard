@@ -14,20 +14,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/akshatrawat095/AgentGuard"
 
 [workspace.dependencies]
-core-store = { package = "agentguard-store", version = "=0.1.4", path = "crates/core-store" }
-core-vault = { package = "agentguard-vault", version = "=0.1.4", path = "crates/core-vault" }
-core-snapshot = { package = "agentguard-snapshot", version = "=0.1.4", path = "crates/core-snapshot" }
-core-mcp = { package = "agentguard-mcp", version = "=0.1.4", path = "crates/core-mcp" }
-core-proxy = { package = "agentguard-proxy", version = "=0.1.4", path = "crates/core-proxy" }
-core-sandbox = { package = "agentguard-sandbox", version = "=0.1.4", path = "crates/core-sandbox" }
-core-supervisor = { package = "agentguard-supervisor", version = "=0.1.4", path = "crates/core-supervisor" }
-core-ipc = { package = "agentguard-ipc", version = "=0.1.4", path = "crates/core-ipc" }
+core-store = { package = "agentguard-store", version = "=0.1.5", path = "crates/core-store" }
+core-vault = { package = "agentguard-vault", version = "=0.1.5", path = "crates/core-vault" }
+core-snapshot = { package = "agentguard-snapshot", version = "=0.1.5", path = "crates/core-snapshot" }
+core-mcp = { package = "agentguard-mcp", version = "=0.1.5", path = "crates/core-mcp" }
+core-proxy = { package = "agentguard-proxy", version = "=0.1.5", path = "crates/core-proxy" }
+core-sandbox = { package = "agentguard-sandbox", version = "=0.1.5", path = "crates/core-sandbox" }
+core-supervisor = { package = "agentguard-supervisor", version = "=0.1.5", path = "crates/core-supervisor" }
+core-ipc = { package = "agentguard-ipc", version = "=0.1.5", path = "crates/core-ipc" }
 
 tokio = { version = "1.54", features = ["full"] }
 hyper = { version = "1.12", features = ["full"] }

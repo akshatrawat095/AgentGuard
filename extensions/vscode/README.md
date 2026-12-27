@@ -1,6 +1,6 @@
 # AgentGuard for VS Code
 
-Local development build for AgentGuard 0.1.4. This extension uses the CLI installed on the machine where your workspace runs. It does not bundle the CLI.
+Local development build for AgentGuard 0.1.5. This extension uses the CLI installed on the machine where your workspace runs. It does not bundle the CLI.
 
 ## Start a session
 

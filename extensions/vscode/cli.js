@@ -49,7 +49,7 @@ async function preview(file, cwd, id, relativePath) {
     return JSON.parse(stdout);
   } catch (err) {
     if (err.stderr?.includes("unrecognized subcommand 'preview'")) {
-      throw new Error('Preview needs AgentGuard 0.1.4. Set agentguardLocal.executable to the local build.');
+      throw new Error('Preview needs AgentGuard 0.1.4 or later. Set agentguardLocal.executable to the local build.');
     }
     throw err;
   }

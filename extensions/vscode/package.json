@@ -3,7 +3,7 @@
   "displayName": "AgentGuard — Sessions & Recovery",
   "description": "Launch supervised coding CLIs and preview workspace recovery from local AgentGuard checkpoints.",
   "publisher": "akshatrawat095",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/akshatrawat095/AgentGuard.git" },
   "engines": { "vscode": "^1.92.0" },

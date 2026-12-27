@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-27
+
+**Upgrade the CLI and desktop app together.** Version 0.1.5 reads older checkpoints. Older versions cannot restore packed checkpoints created by this release. Initial capture, preview and rewind can still take several minutes in workspaces with 100,000 files.
+
 - Share snapshot reads across workers while preserving pack order. Set `AGENTGUARD_TIMINGS=1` to see startup timings.
 - Check the packaged Windows CLI and desktop architectures and run recovery from the extracted CLI on both x64 and ARM64.
 - Compare direct and supervised local Ollama requests with optional memory mapping and GPU layer settings in the test script.
