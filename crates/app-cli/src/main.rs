@@ -420,8 +420,17 @@ async fn cmd_run(
         IsolationMode::SafeEnvOnly
     };
     let vault = Arc::new(Vault::from_workspace(&session_id, &ws, mode, force_tracked)?);
+    let snapshot_start = std::time::Instant::now();
     let snapshot = Arc::new(SnapshotEngine::open(ws.clone(), session_id.clone(), store.clone())?);
     let base_cp = snapshot.checkpoint(None, "session_start", &[])?;
+    if std::env::var_os("AGENTGUARD_TIMINGS").is_some() {
+        eprintln!(
+            "[agentguard] initial_snapshot_ms={} checkpoint_ms={} incremental_hashes={}",
+            snapshot_start.elapsed().as_millis(),
+            base_cp.elapsed_ms,
+            base_cp.files_hashed
+        );
+    }
 
     let ca = Arc::new(CaAuthority::load_or_create()?);
     let tracker = SupervisorTracker::new();

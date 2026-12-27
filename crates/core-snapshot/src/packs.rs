@@ -1,14 +1,17 @@
 use super::*;
 use serde::ser::SerializeStruct;
+use std::io::IsTerminal;
+use std::sync::atomic::AtomicUsize;
 
+const STRIPE: usize = 16;
 const GROUP: usize = 256;
+const WORKER_LIMIT: usize = if cfg!(windows) { 16 } else { 8 };
 const SMALL: usize = 4096;
 
 pub(super) fn scan_workers(count: usize) -> usize {
     // Bound memory and outstanding file handles across both full scans. The
     // higher Windows limit overlaps cold NTFS opens on large workspaces.
-    let limit = if cfg!(windows) { 16 } else { 8 };
-    count.div_ceil(GROUP).clamp(1, limit)
+    count.div_ceil(GROUP).clamp(1, WORKER_LIMIT)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,18 +100,46 @@ impl PackReader {
 // Only publish the manifest once every pack has been flushed and renamed.
 pub(super) fn capture_tree(paths: &[PathBuf], dir: &Path) -> Result<HashMap<PathBuf, FileMeta>> {
     let mut files = HashMap::with_capacity(paths.len());
-    let workers = scan_workers(paths.len());
+
+    // Schedule reads independently of pack boundaries. The last stripe to
+    // finish writes the pack in input order, outside the lock.
+    struct Stripe<'a> {
+        start: usize,
+        files: Vec<(&'a Path, FileMeta, Vec<u8>)>,
+    }
+    const _: () = assert!(GROUP.is_multiple_of(STRIPE));
+    let next = AtomicUsize::new(0);
+    let groups: Vec<Mutex<Vec<Stripe>>> = (0..paths.len().div_ceil(GROUP))
+        .map(|_| Mutex::default())
+        .collect();
+    // Excess parallelism slows cached reads. Overlap cold NTFS opens on
+    // medium workspaces without starting all 16 threads for a single pack.
+    let workers = if cfg!(windows) && paths.len() >= GROUP {
+        paths.len().div_ceil(GROUP / 2).clamp(4, WORKER_LIMIT)
+    } else {
+        scan_workers(paths.len())
+    };
+    let progress = std::io::stderr()
+        .is_terminal()
+        .then(|| Mutex::new((0usize, Instant::now())));
     let mut large = Vec::new();
     std::thread::scope(|scope| -> Result<()> {
         let mut tasks = Vec::new();
-        for i in 0..workers {
+        for _ in 0..workers {
+            let (next, groups, progress) = (&next, &groups, &progress);
             tasks.push(scope.spawn(move || -> Result<_> {
                 let mut captured = Vec::new();
                 let mut deferred = Vec::new();
-                for group in paths.chunks(GROUP).skip(i).step_by(workers) {
-                    let mut data = Vec::new();
-                    let start = captured.len();
-                    for path in group {
+                loop {
+                    let start = next.fetch_add(STRIPE, Ordering::Relaxed);
+                    if start >= paths.len() {
+                        break;
+                    }
+                    let mut stripe = Stripe {
+                        start,
+                        files: Vec::new(),
+                    };
+                    for path in &paths[start..(start + STRIPE).min(paths.len())] {
                         if is_sqlite_sidecar(path) || is_sqlite_db(path) {
                             continue;
                         }
@@ -122,28 +153,55 @@ pub(super) fn capture_tree(paths: &[PathBuf], dir: &Path) -> Result<HashMap<Path
                             deferred.push(path);
                             continue;
                         }
-                        let (mut meta, bytes) = read_ordinary(&mut file, &md)?;
+                        let (meta, bytes) = read_ordinary(&mut file, &md)?;
                         if paths.len() >= GROUP && bytes.len() <= SMALL && !is_force_included(path)
                         {
-                            meta.pack = Some(PackLocation {
-                                hash: String::new(),
-                                offset: data.len() as u32,
-                            });
-                            data.extend_from_slice(&bytes);
+                            stripe.files.push((path, meta, bytes));
                         } else {
                             write_blob_if_missing(dir, &meta.blake3, &bytes)?;
+                            captured.push((path.clone(), meta));
                         }
-                        captured.push((path.clone(), meta));
                     }
-                    let mut pending = captured[start..]
-                        .iter_mut()
-                        .filter_map(|(_, m)| m.pack.as_mut())
-                        .peekable();
-                    if pending.peek().is_some() {
+                    let index = start / GROUP;
+                    let expected = (paths.len() - index * GROUP).min(GROUP).div_ceil(STRIPE);
+                    let mut pieces = {
+                        let mut group = groups[index].lock().unwrap();
+                        group.push(stripe);
+                        if group.len() < expected {
+                            continue;
+                        }
+                        std::mem::take(&mut *group)
+                    };
+                    pieces.sort_unstable_by_key(|piece| piece.start);
+                    let mut data = Vec::new();
+                    let first = captured.len();
+                    for (path, mut meta, bytes) in pieces.into_iter().flat_map(|piece| piece.files)
+                    {
+                        meta.pack = Some(PackLocation {
+                            hash: String::new(),
+                            offset: data.len() as u32,
+                        });
+                        data.extend_from_slice(&bytes);
+                        captured.push((path.to_owned(), meta));
+                    }
+                    if first < captured.len() {
                         let hash = blake3::hash(&data).to_hex().to_string();
                         write_blob_if_missing(dir, &hash, &data)?;
-                        for entry in pending {
-                            entry.hash.clone_from(&hash);
+                        for (_, meta) in &mut captured[first..] {
+                            meta.pack.as_mut().unwrap().hash.clone_from(&hash);
+                        }
+                    }
+                    if let Some(progress) = progress {
+                        let mut state = progress.lock().unwrap();
+                        state.0 += (paths.len() - index * GROUP).min(GROUP);
+                        if state.1.elapsed() >= Duration::from_secs(5) {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[agentguard] Snapshot scan: {} of {} paths checked",
+                                state.0,
+                                paths.len()
+                            );
+                            state.1 = Instant::now();
                         }
                     }
                 }
@@ -183,6 +241,13 @@ mod tests {
             std::fs::write(&p, if i == 0 { vec![] } else { vec![i as u8; 11] }).unwrap();
             paths.push(p);
         }
+        // An entire skipped stripe and a partial final stripe must still flush.
+        for i in 0..STRIPE {
+            paths.push(ws.join(format!("missing-{i}")));
+        }
+        let tail = ws.join("tail");
+        std::fs::write(&tail, "last").unwrap();
+        paths.push(tail.clone());
         let env = ws.join(".env.test");
         std::fs::write(&env, "test").unwrap();
         paths.push(env.clone());
@@ -190,6 +255,17 @@ mod tests {
         std::fs::write(&large, vec![42; SMALL + 1]).unwrap();
         paths.push(large.clone());
         let captured = capture_tree(&paths, &blobs).unwrap();
+        let expected: Vec<_> = (1..GROUP).flat_map(|i| [i as u8; 11]).collect();
+        assert_eq!(
+            captured[&paths[0]].storage_hash(),
+            blake3::hash(&expected).to_hex().as_str()
+        );
+        assert_eq!(
+            captured[&tail].storage_hash(),
+            blake3::hash(b"last").to_hex().as_str()
+        );
+        assert_eq!(captured.len(), GROUP + 3);
+        paths.drain(GROUP..GROUP + STRIPE);
         assert_eq!(
             captured[&paths[0]].storage_hash(),
             captured[&paths[255]].storage_hash()

@@ -149,12 +149,24 @@ impl SnapshotEngine {
     }
 
     fn build_baseline(&self) -> Result<()> {
+        let started = Instant::now();
         let paths = walk_workspace(&self.workspace)?;
+        let walked = started.elapsed();
         let mut manifest = capture_tree(&paths, &self.blobs_dir)?;
+        let captured = started.elapsed();
         for abs in paths.iter().filter(|p| is_sqlite_db(p)) {
             if let Some((meta, _)) = capture_file(abs, &self.blobs_dir, true)? {
                 manifest.insert(abs.clone(), meta);
             }
+        }
+        if std::env::var_os("AGENTGUARD_TIMINGS").is_some() {
+            eprintln!(
+                "[agentguard] baseline files={} walk_ms={} capture_ms={} sqlite_ms={}",
+                manifest.len(),
+                walked.as_millis(),
+                (captured - walked).as_millis(),
+                (started.elapsed() - captured).as_millis()
+            );
         }
         *self.manifest.lock().expect("manifest lock poisoned") = manifest;
         Ok(())

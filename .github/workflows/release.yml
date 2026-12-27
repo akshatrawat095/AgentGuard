@@ -134,12 +134,20 @@ jobs:
           New-Item -ItemType Directory -Force dist-pkg | Out-Null
           Compress-Archive -Path target/release/agentguard.exe,target/release/agentguard-ui.exe -DestinationPath dist-pkg/agentguard-windows-aarch64.zip -Force
 
+      - name: Verify native Windows package architecture, version and recovery
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $arch = if ('${{ matrix.target }}' -eq 'windows-arm64') { 'aarch64' } else { 'x86_64' }
+          python scripts/check_windows_archive.py $arch
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
           path: dist-pkg/*
 
   release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     permissions:
       contents: write
