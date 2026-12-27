@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Share snapshot reads across workers while preserving pack order. Set `AGENTGUARD_TIMINGS=1` to see startup timings.
+- Check the packaged Windows CLI and desktop architectures and run recovery from the extracted CLI on both x64 and ARM64.
+- Compare direct and supervised local Ollama requests with optional memory mapping and GPU layer settings in the test script.
 - Keep approval controls in the original session, handle expired requests and ignore late refreshes after decisions.
 - Restore moved folders and rescan if the filesystem watcher fails. Small files in large workspaces can share compressed snapshot packs. Earlier versions cannot restore these new packs.
 - Count ordinary Ollama responses in the session activity report.

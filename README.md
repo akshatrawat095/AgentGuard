@@ -165,6 +165,8 @@ To restore a checkpoint, run `agentguard rewind 1` from the original workspace r
 
 **Rewind can remove ordinary files created after the checkpoint**, including files you created yourself. Save any work you want to keep first.
 
+**Diagnosing slow starts.** Set `AGENTGUARD_TIMINGS=1` in the environment before running `agentguard run` to print local snapshot timings to standard error. The breakdown includes directory traversal, file capture, SQLite backup and the initial checkpoint. The initial snapshot total includes the checkpoint. Unset the variable to turn this off.
+
 **Checkpoint compatibility in this checkout.** For workspaces with at least 256 files, the new snapshot engine can store small files together in compressed packs. It still reads older checkpoints. Keep the CLI and desktop app on the same build. Older releases cannot restore packed checkpoints, including safety checkpoints made during rewind.
 
 Rewind uses SQLite’s backup API to restore live databases. Idle connections can stay open. A reader already inside a transaction sees its previous snapshot until that transaction ends. If a writer blocks the restore, finish its transaction and retry the same checkpoint. Rewind stops before changing ordinary files if it cannot back up or restore a live database.
@@ -285,6 +287,16 @@ The [experimental JetBrains plugin](extensions/jetbrains/README.md) shows checkp
 | Ollama | AgentGuard checks for a loopback `OLLAMA_HOST`. If unset, it probes `127.0.0.1:11434`. |
 | LM Studio, vLLM, and compatible servers | Set `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` to the server’s loopback URL before launching the client through AgentGuard. The client must use that variable. |
 | Git, Cargo, Node.js, Python, and other tools | Run the tool under `agentguard run`. Proxy settings and certificate support vary by client. See [Limitations](#limitations) for pinned TLS. |
+
+If Ollama reports a CUDA host buffer allocation failure, check available system memory as well as VRAM. For clients that expose Ollama request options, try `"use_mmap": true` under `options`. On a 4 GiB RTX 2050, this allowed `gemma4:e2b` to load with CUDA and a 512-token context. Memory needs vary by model and context length.
+
+From a source checkout, compare direct and supervised inference with an already installed model and a running local Ollama server. The test sends the same arithmetic prompt twice. It leaves your server configuration unchanged.
+
+```sh
+python scripts/check_ollama.py target/release/agentguard gemma4:e2b --compare --mmap
+```
+
+On Windows, use `target/release/agentguard.exe`. To test an explicit GPU layer count, add `--gpu-layers 32`. Check the Ollama server log for the actual backend and layer count.
 
 ### Configure MCP and hooks
 
