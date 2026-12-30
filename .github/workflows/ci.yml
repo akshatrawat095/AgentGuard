@@ -76,6 +76,11 @@ jobs:
           npm ci
           npm run build
 
+      - name: Check Windows installer PATH precedence
+        if: matrix.target == 'windows-x64'
+        shell: powershell
+        run: ./scripts/test_install.ps1
+
       - name: Check desktop approvals across sessions in Chrome
         if: matrix.target == 'windows-x64'
         run: node crates/app-desktop/approval-smoke.mjs

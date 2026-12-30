@@ -32,13 +32,56 @@ if (-not [string]::IsNullOrWhiteSpace($SourceDir)) {
   throw "Pass -SourceDir <path> for local binaries or set -Repo <owner/repo> (or AGENTGUARD_REPO) to download a GitHub Release."
 }
 
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$InstallDir*") {
-  $NextPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
-  [Environment]::SetEnvironmentVariable("Path", $NextPath, "User")
-  Write-Host "Added $InstallDir to User PATH. Open a new terminal window to use 'agentguard'."
-} else {
-  Write-Host "$InstallDir is already on User PATH."
+# Keep the installer self-contained for "irm ... | iex".
+function Get-AgentGuardInstallPath([string]$CurrentPath, [string]$Bin) {
+  if ([string]::IsNullOrEmpty($CurrentPath)) { return $Bin }
+  $entries = @(foreach ($entry in $CurrentPath.Split(';')) {
+    $expanded = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+    if ($expanded.TrimEnd('\', '/') -ne $Bin.TrimEnd('\', '/')) { $entry }
+  })
+  return (@($Bin) + $entries) -join ';'
 }
 
-Write-Host "Installed binaries to $InstallDir"
+$InstallDir = (Get-Item -LiteralPath $InstallDir).FullName
+$InstalledExe = Join-Path $InstallDir 'agentguard.exe'
+if (!(Test-Path -LiteralPath $InstalledExe -PathType Leaf)) { throw "Missing $InstalledExe" }
+
+$Previous = Get-Command agentguard -ErrorAction SilentlyContinue
+if ($Previous -and $Previous.CommandType -eq 'Application' -and $Previous.Path -ne $InstalledExe) {
+  Write-Warning "Another AgentGuard installation was first on PATH at $($Previous.Path). Keeping both copies."
+}
+
+# Preserve unexpanded variables and the registry value type on older PowerShell.
+$UserKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+try {
+  $UserPath = $UserKey.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+  $NextPath = Get-AgentGuardInstallPath $UserPath $InstallDir
+  if ($UserPath -cne $NextPath) {
+    if ($null -ne $UserPath -and $UserKey.GetValueKind('Path') -eq 'ExpandString') {
+      $UserKey.SetValue('Path', $NextPath, 'ExpandString')
+      Write-Host 'Sign out and back in if new terminals still use the previous PATH.'
+    } else {
+      [Environment]::SetEnvironmentVariable('Path', $NextPath, 'User')
+    }
+  }
+} finally {
+  $UserKey.Dispose()
+}
+
+foreach ($dir in ([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';')) {
+  if (!$dir) { continue }
+  $candidate = [IO.Path]::Combine($dir.Trim().Trim('"'), 'agentguard.exe')
+  if ([IO.File]::Exists($candidate)) {
+    if ($candidate -ne $InstalledExe) {
+      Write-Warning "System PATH may still select $candidate in new terminals. Run $InstalledExe directly."
+    }
+    break
+  }
+}
+$env:Path = Get-AgentGuardInstallPath $env:Path $InstallDir
+$Selected = Get-Command agentguard -ErrorAction SilentlyContinue
+if (!$Selected -or $Selected.CommandType -ne 'Application' -or $Selected.Path -ne $InstalledExe) {
+  Write-Warning "A different command takes precedence. Run $InstalledExe directly."
+} else {
+  Write-Host "Using $InstalledExe"
+}
